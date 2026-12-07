@@ -6,11 +6,11 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter"
-	"github.com/metacubex/mihomo/adapter/outbound"
 	C "github.com/metacubex/mihomo/constant"
 )
 
@@ -24,6 +24,18 @@ func (c *fragmentObservationConn) SetDeadline(time.Time)error{return nil}
 func (c *fragmentObservationConn) SetReadDeadline(time.Time)error{return nil}
 func (c *fragmentObservationConn) SetWriteDeadline(time.Time)error{return nil}
 
+// ParseProxy adds an autoCloseProxyAdapter around the outbound. Its public
+// interface delegates DialContext, not the concrete VLESS StreamConnContext.
+// Inject the already-connected transport through the supported dialer contract
+// and exercise that complete production path without opening a network socket.
+type fragmentObservationDialer struct { conn *fragmentObservationConn; calls int }
+func (d *fragmentObservationDialer) DialContext(_ context.Context, network, address string)(net.Conn,error){
+	d.calls++
+	if network!="tcp"||address!="127.0.0.1:443"{return nil,io.ErrUnexpectedEOF}
+	return d.conn,nil
+}
+func (d *fragmentObservationDialer) ListenPacket(context.Context,string,string,netip.AddrPort)(net.PacketConn,error){return nil,io.ErrUnexpectedEOF}
+
 func nativeFragmentOption()map[string]any{return map[string]any{"packets":[]int{1,3},"lengths":[][]int{{100,200}},"delays":[][]int{{0,0}},"max-split":[]int{0,0}}}
 func nativeVlessMapping()map[string]any{return map[string]any{"name":"Autopilot native fragmentation fixture","type":"vless","server":"127.0.0.1","port":443,"uuid":"12345678-1234-4234-9234-123456789abc","network":"ws","tls":true,"servername":"fragment-fixture.example","client-fingerprint":"firefox","ws-opts":map[string]any{"path":"/fixture","headers":map[string]any{"Host":"fragment-fixture.example"}}}}
 
@@ -35,11 +47,12 @@ func TestAutopilotFragmentNativeParserActivatesBeforeWebsocketTLS(t *testing.T){
 	for _,network:=range []string{"ws","tcp"}{t.Run(network,func(t *testing.T){
 		mapping:=nativeVlessMapping();mapping["network"]=network
 		policy:=nativeFragmentOption();policy["lengths"]=[][]int{{17,17}};mapping["tcp-fragment-opts"]=policy
-		parsed,err:=adapter.ParseProxy(mapping);if err!=nil{t.Fatal("canonical native option was rejected",err)}
-		wrapper,ok:=parsed.(*adapter.Proxy);if !ok{t.Fatal("unexpected parsed proxy wrapper")}
-		vless,ok:=wrapper.ProxyAdapter.(*outbound.Vless);if !ok{t.Fatal("option did not produce VLESS")};defer vless.Close()
-		raw:=&fragmentObservationConn{};ctx,cancel:=context.WithTimeout(context.Background(),time.Second);defer cancel()
-		_,err=vless.StreamConnContext(ctx,raw,&C.Metadata{NetWork:C.TCP,Host:"target.example",DstPort:443})
+		raw:=&fragmentObservationConn{};dialer:=&fragmentObservationDialer{conn:raw}
+		parsed,err:=adapter.ParseProxy(mapping,adapter.WithDialerForAPI(dialer));if err!=nil{t.Fatal("canonical native option was rejected",err)};defer parsed.Close()
+		if parsed.Type()!=C.Vless{t.Fatal("option did not produce VLESS")}
+		ctx,cancel:=context.WithTimeout(context.Background(),time.Second);defer cancel()
+		_,err=parsed.DialContext(ctx,&C.Metadata{NetWork:C.TCP,Host:"target.example",DstPort:443})
+		if dialer.calls!=1{t.Fatal("parsed native adapter bypassed the injected TCP transport")}
 		if err==nil{t.Fatal("EOF peer unexpectedly completed TLS")}
 		if len(raw.writes)<2{t.Fatal("native tcp-fragment-opts was silently ignored")}
 		for _,chunk:=range raw.writes{if len(chunk)>17{t.Fatal("ClientHello bypassed native fragmentation")}}

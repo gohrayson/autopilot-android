@@ -135,7 +135,7 @@
   "overlay": [
     {
       "path": "adapter/outbound/autopilot_fragment_test.go",
-      "sha256": "997129cf01df6d1fdd91e2c0f2b5196c53d05e487ed566051e97b4512eab4ec7"
+      "sha256": "20a09794a73e4310e1bf9eb63759e2995c844ee3464e1b4888367076fd2d094b"
     },
     {
       "path": "component/autopilotfragment/config.go",
