@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 1,
+  "version": "v1.19.32-autopilot-fragment.1",
+  "upstream": {
+    "repository": "https://github.com/MetaCubeX/mihomo",
+    "tag": "v1.19.32",
+    "commit": "88dcbf7f1614a67c3b36b848ee3592dfa92ada36"
+  },
+  "sources": [
+    {
+      "path": "go.mod",
+      "sha256": "72b10f80ec33e2e06dee425a75e499d5818039c99d4e25f745d0bca349c90af5",
+      "hunks": []
+    },
+    {
+      "path": "adapter/parser.go",
+      "sha256": "e57a1b05b809a1f0fea0c283711d5e36f5e75ed334bd76762b4a7e9b28a270c8",
+      "patchedSha256": "9ee00c2ac37de5d3d6f928a94e261ca8e304b45a76dad463024d508dd80512fb",
+      "hunks": [
+        {
+          "startLine": 7,
+          "remove": [
+            "\t\"github.com/metacubex/mihomo/common/structure\""
+          ],
+          "insert": [
+            "\t\"github.com/metacubex/mihomo/common/structure\"",
+            "\t\"github.com/metacubex/mihomo/component/autopilotfragment\""
+          ]
+        },
+        {
+          "startLine": 18,
+          "remove": [
+            "\topt := applyProxyOptions(options...)"
+          ],
+          "insert": [
+            "\tif fragmentOptions, present := mapping[\"tcp-fragment-opts\"]; present {",
+            "\t\tif proxyType != \"vless\" {",
+            "\t\t\treturn nil, fmt.Errorf(\"autopilot tcp-fragment-opts: only VLESS is supported\")",
+            "\t\t}",
+            "\t\tif _, fragmentErr := autopilotfragment.Parse(fragmentOptions); fragmentErr != nil {",
+            "\t\t\treturn nil, fragmentErr",
+            "\t\t}",
+            "\t}",
+            "",
+            "\topt := applyProxyOptions(options...)"
+          ]
+        }
+      ]
+    },
+    {
+      "path": "adapter/outbound/vless.go",
+      "sha256": "d9d0fecdf7adb3f21a3aadcc90c0afc50c30bb72b6d9e31cd9a87f981e9afcac",
+      "patchedSha256": "3435b0f1248c657fc18f20af9fd2f15939b51faf4efd6241be436c7763abea57",
+      "hunks": [
+        {
+          "startLine": 16,
+          "remove": [
+            "\t\"github.com/metacubex/mihomo/component/ca\""
+          ],
+          "insert": [
+            "\t\"github.com/metacubex/mihomo/component/autopilotfragment\"",
+            "\t\"github.com/metacubex/mihomo/component/ca\""
+          ]
+        },
+        {
+          "startLine": 42,
+          "remove": [
+            "\toption *VlessOption"
+          ],
+          "insert": [
+            "\toption *VlessOption",
+            "\ttcpFragment *autopilotfragment.Config"
+          ]
+        },
+        {
+          "startLine": 59,
+          "remove": [
+            "\tBasicOption"
+          ],
+          "insert": [
+            "\tBasicOption",
+            "\tTCPFragmentOpts map[string]any `proxy:\"tcp-fragment-opts,omitempty\"`"
+          ]
+        },
+        {
+          "startLine": 155,
+          "remove": [
+            "func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (_ net.Conn, err error) {"
+          ],
+          "insert": [
+            "func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (_ net.Conn, err error) {",
+            "\tif v.tcpFragment != nil {",
+            "\t\tfragmented, wrapErr := autopilotfragment.NewConn(ctx, c, v.tcpFragment)",
+            "\t\tif wrapErr != nil {",
+            "\t\t\treturn nil, wrapErr",
+            "\t\t}",
+            "\t\tc = fragmented",
+            "\t\tdefer fragmented.DetachContext()",
+            "\t}"
+          ]
+        },
+        {
+          "startLine": 462,
+          "remove": [
+            "func NewVless(option VlessOption) (*Vless, error) {"
+          ],
+          "insert": [
+            "func NewVless(option VlessOption) (*Vless, error) {",
+            "\tvar fragmentConfig *autopilotfragment.Config",
+            "\tif option.TCPFragmentOpts != nil {",
+            "\t\tvar fragmentErr error",
+            "\t\tfragmentConfig, fragmentErr = autopilotfragment.Parse(option.TCPFragmentOpts)",
+            "\t\tif fragmentErr != nil {",
+            "\t\t\treturn nil, fragmentErr",
+            "\t\t}",
+            "\t\tif fragmentErr = fragmentConfig.ValidateNetwork(option.Network); fragmentErr != nil {",
+            "\t\t\treturn nil, fragmentErr",
+            "\t\t}",
+            "\t}"
+          ]
+        },
+        {
+          "startLine": 507,
+          "remove": [
+            "\t\toption: &option,"
+          ],
+          "insert": [
+            "\t\toption: &option,",
+            "\t\ttcpFragment: fragmentConfig,"
+          ]
+        }
+      ]
+    }
+  ],
+  "overlay": [
+    {
+      "path": "adapter/outbound/autopilot_fragment_test.go",
+      "sha256": "997129cf01df6d1fdd91e2c0f2b5196c53d05e487ed566051e97b4512eab4ec7"
+    },
+    {
+      "path": "component/autopilotfragment/config.go",
+      "sha256": "902822733d3b4dcb868d917aba8808144aa525dfab6f377b43154fb03ce6365a"
+    },
+    {
+      "path": "component/autopilotfragment/config_test.go",
+      "sha256": "a097012175968e05982cc6aaba8bd87ef4ba867e874b90cca9a04feb0d00f93c"
+    },
+    {
+      "path": "component/autopilotfragment/conn.go",
+      "sha256": "09bce762dc864c4bc2bd54df075e7ee4db249b0485a7780ff795f04644637539"
+    },
+    {
+      "path": "component/autopilotfragment/conn_test.go",
+      "sha256": "33f49e026ac53dc3c85ee90f33701656081a62a9c078116984945d747c78f0d8"
+    }
+  ]
+}

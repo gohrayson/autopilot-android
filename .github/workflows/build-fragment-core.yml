@@ -1,0 +1,135 @@
+name: Build and verify Autopilot fragmentation core
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: autopilot-fragment-core-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  native-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GOMAXPROCS: '2'
+      GOFLAGS: '-p=2'
+      SOURCE_DATE_EPOCH: '1700000000'
+      NDK_VERSION: '28.0.13004108'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: MetaCubeX/mihomo
+          ref: 88dcbf7f1614a67c3b36b848ee3592dfa92ada36
+          path: .native-build/mihomo
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: oviron/libmihomo-android
+          ref: 5acd6a9ebf7946e18c8f0feaf8302fedf4ebb17d
+          path: .native-build/android-wrapper
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+          cache: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: '12266719'
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - uses: gradle/actions/setup-gradle@v5
+      - name: Locate source and apply pinned patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f native/apply-mihomo-patch.cjs ]]; then
+            native="$GITHUB_WORKSPACE/native"
+          else
+            native="$GITHUB_WORKSPACE/android/native"
+          fi
+          test -f "$native/apply-mihomo-patch.cjs"
+          echo "AUTOPILOT_NATIVE_DIR=$native" >> "$GITHUB_ENV"
+          mkdir -p native-results/artifacts
+          AUTOPILOT_MIHOMO_SOURCE="$GITHUB_WORKSPACE/.native-build/mihomo" node --test "$native/apply-mihomo-patch.test.cjs" | tee native-results/applier-tests.txt
+          node "$native/apply-mihomo-patch.cjs" "$GITHUB_WORKSPACE/.native-build/mihomo" | tee native-results/patch-receipt.txt
+          go version | tee native-results/go-version.txt
+      - name: Verify standalone fragmentation and native adapter activation
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/.native-build/mihomo"
+          go test -race -count=1 -tags with_gvisor -json ./component/autopilotfragment | tee "$GITHUB_WORKSPACE/native-results/go-fragment-tests.jsonl"
+          go test -race -count=1 -tags with_gvisor -run '^TestAutopilot' -json ./adapter/outbound | tee "$GITHUB_WORKSPACE/native-results/go-adapter-tests.jsonl"
+          python3 - "$GITHUB_WORKSPACE/native-results" <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          for name in ['go-fragment-tests.jsonl', 'go-adapter-tests.jsonl']:
+              events = [json.loads(line) for line in (root / name).read_text().splitlines() if line.strip()]
+              passed = {e['Test'] for e in events if e.get('Action') == 'pass' and 'Test' in e}
+              failed = [e for e in events if e.get('Action') in ['fail', 'skip']]
+              assert passed and not failed, f'Absent, failed or skipped native tests: {name}'
+              print(f'NATIVE_TEST_JSON_RECEIPT file={name} passed={len(passed)} failures=0 skipped=0')
+          PY
+      - name: Build Windows native core
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/.native-build/mihomo"
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOAMD64=v1 go build \
+            -tags with_gvisor -trimpath \
+            -ldflags '-X github.com/metacubex/mihomo/constant.Version=v1.19.32-autopilot-fragment.1 -X github.com/metacubex/mihomo/constant.BuildTime=2026-12-07T00:00:00Z -w -s -buildid=' \
+            -o "$GITHUB_WORKSPACE/native-results/artifacts/mihomo-autopilot-fragment.1-windows-amd64.exe" .
+      - name: Install Android build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "ndk;$NDK_VERSION" 'platforms;android-36' 'build-tools;36.0.0' 'cmake;3.22.1' > native-results/sdk-install.txt 2>&1
+      - name: Build the same patched source into all Android ABIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          wrapper="$GITHUB_WORKSPACE/.native-build/android-wrapper"
+          cd "$wrapper/src/main/jni/core"
+          go mod edit -replace "github.com/metacubex/mihomo=$GITHUB_WORKSPACE/.native-build/mihomo"
+          go mod tidy
+          cd "$wrapper"
+          export ANDROID_NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          export GO_LDFLAGS='-w -s -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.32-autopilot-fragment.1 -X github.com/metacubex/mihomo/constant.BuildTime=2026-12-07T00:00:00Z'
+          bash ./build-native.sh 2>&1 | tee "$GITHUB_WORKSPACE/native-results/android-native-build.txt"
+          bash ./scripts/check-jni-exports.sh | tee "$GITHUB_WORKSPACE/native-results/jni-exports.txt"
+          chmod +x gradlew
+          ./gradlew :assembleRelease --no-daemon --max-workers=2 --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/native-results/android-aar-build.txt"
+          cp build/outputs/aar/libmihomo-android-release.aar "$GITHUB_WORKSPACE/native-results/artifacts/libmihomo-android-v0.3.11-autopilot-fragment.1.aar"
+      - name: Preserve complete corresponding source and artifact hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          wrapper="$GITHUB_WORKSPACE/.native-build/android-wrapper"
+          # Use a relative replacement in the distributed source tree.
+          cd "$wrapper/src/main/jni/core"
+          go mod edit -replace 'github.com/metacubex/mihomo=../../../../../mihomo'
+          cd "$GITHUB_WORKSPACE/.native-build"
+          tar --exclude='.git' --exclude='.gradle' --exclude='build' --exclude='.cxx' --exclude='jniLibs' \
+            --sort=name --mtime='@1700000000' --owner=0 --group=0 --numeric-owner \
+            -czf "$GITHUB_WORKSPACE/native-results/artifacts/autopilot-fragment.1-corresponding-source.tar.gz" mihomo android-wrapper
+          cd "$GITHUB_WORKSPACE/native-results/artifacts"
+          sha256sum * | tee SHA256SUMS.txt
+      - name: Upload build evidence and candidate cores
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: autopilot-fragment-core-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          if-no-files-found: error
+          path: native-results/**

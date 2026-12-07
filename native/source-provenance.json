@@ -1,0 +1,81 @@
+{
+  "schemaVersion": 1,
+  "version": "v1.19.32-autopilot-fragment.1",
+  "upstream": {
+    "repository": "https://github.com/MetaCubeX/mihomo",
+    "tag": "v1.19.32",
+    "commit": "88dcbf7f1614a67c3b36b848ee3592dfa92ada36"
+  },
+  "sources": [
+    {
+      "repository": "hiddify/hiddify-sing-box",
+      "commit": "e4ec26bfb0fc0f2ff189612326e26070e8abe815",
+      "path": "hiddify/finalmask/xray_conf.go",
+      "blobSha": "2f2a1c47e1fa9ece4082451105ff742133a9ec6e",
+      "url": "https://github.com/hiddify/hiddify-sing-box/blob/e4ec26bfb0fc0f2ff189612326e26070e8abe815/hiddify/finalmask/xray_conf.go"
+    },
+    {
+      "repository": "hiddify/hiddify-sing-box",
+      "commit": "e4ec26bfb0fc0f2ff189612326e26070e8abe815",
+      "path": "hiddify/finalmask/xray_range.go",
+      "blobSha": "0bf244d81e161423067cccb4e95f096dd6b18e91",
+      "url": "https://github.com/hiddify/hiddify-sing-box/blob/e4ec26bfb0fc0f2ff189612326e26070e8abe815/hiddify/finalmask/xray_range.go"
+    },
+    {
+      "repository": "hiddify/hiddify-sing-box",
+      "commit": "e4ec26bfb0fc0f2ff189612326e26070e8abe815",
+      "path": "common/dialer/h_finalmask.go",
+      "blobSha": "3fa0d573197e0241d559f29da0d1567e3292ce71",
+      "url": "https://github.com/hiddify/hiddify-sing-box/blob/e4ec26bfb0fc0f2ff189612326e26070e8abe815/common/dialer/h_finalmask.go"
+    },
+    {
+      "repository": "hiddify/hiddify-sing-box",
+      "commit": "e4ec26bfb0fc0f2ff189612326e26070e8abe815",
+      "path": "option/h_finalmask.go",
+      "blobSha": "4b21060fa3db80a930b916c728e73a2703b6f9d3",
+      "url": "https://github.com/hiddify/hiddify-sing-box/blob/e4ec26bfb0fc0f2ff189612326e26070e8abe815/option/h_finalmask.go"
+    },
+    {
+      "repository": "XTLS/Xray-core",
+      "commit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
+      "path": "transport/internet/finalmask/fragment/conn.go",
+      "blobSha": "3c65a8bd509e329149425e1273f31648502f8ce0",
+      "url": "https://github.com/XTLS/Xray-core/blob/676eaf66f8f05d4d558ee7a74b4736623d3feeb9/transport/internet/finalmask/fragment/conn.go"
+    },
+    {
+      "repository": "XTLS/Xray-core",
+      "commit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
+      "path": "LICENSE",
+      "blobSha": "a612ad9813b006ce81d1ee438dd784da99a54007",
+      "url": "https://github.com/XTLS/Xray-core/blob/676eaf66f8f05d4d558ee7a74b4736623d3feeb9/LICENSE"
+    },
+    {
+      "repository": "hiddify/hiddify-sing-box",
+      "commit": "e4ec26bfb0fc0f2ff189612326e26070e8abe815",
+      "path": "LICENSE",
+      "blobSha": "175f35038fd936eb50439a4eb12d64501feb830c",
+      "url": "https://github.com/hiddify/hiddify-sing-box/blob/e4ec26bfb0fc0f2ff189612326e26070e8abe815/LICENSE"
+    },
+    {
+      "repository": "XTLS/Xray-core",
+      "commit": "676eaf66f8f05d4d558ee7a74b4736623d3feeb9",
+      "path": "common/crypto/crypto.go",
+      "blobSha": "e9320a1c10794bae501ff2d7f63ba8abde760125",
+      "url": "https://github.com/XTLS/Xray-core/blob/676eaf66f8f05d4d558ee7a74b4736623d3feeb9/common/crypto/crypto.go"
+    }
+  ],
+  "nativeSourcePins": [
+    {
+      "path": "go.mod",
+      "sha256": "72b10f80ec33e2e06dee425a75e499d5818039c99d4e25f745d0bca349c90af5"
+    },
+    {
+      "path": "adapter/parser.go",
+      "sha256": "e57a1b05b809a1f0fea0c283711d5e36f5e75ed334bd76762b4a7e9b28a270c8"
+    },
+    {
+      "path": "adapter/outbound/vless.go",
+      "sha256": "d9d0fecdf7adb3f21a3aadcc90c0afc50c30bb72b6d9e31cd9a87f981e9afcac"
+    }
+  ]
+}
