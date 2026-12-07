@@ -51,6 +51,7 @@ public class ProviderHttp {
     static final String ONE_ORIGIN = ONE_HOSTS.get(0).url;
     private static final List<String> ONE_ORIGINS = Collections.unmodifiableList(ONE_HOSTS.stream().map(origin -> origin.url).collect(Collectors.toList()));
     private static final List<String> ONE_ORIGIN_IDS = Collections.unmodifiableList(ONE_HOSTS.stream().map(origin -> origin.id).collect(Collectors.toList()));
+    static final int MAX_SUBSCRIPTION_BYTES = 8 * 1024 * 1024;
     static final String OCTO_URL = "https://ohgp2.serviseapi.com/api/v2/";
     private static final String[] ONE_PATHS = { "/api/auth/login", "/api/auth/refresh", "/api/user/client-info", "/api/user/subscription/encrypted" };
 
@@ -105,6 +106,13 @@ public class ProviderHttp {
         finally { budget.close(); }
     }
 
+    /** The subscription URL is a credential. It is never added to errors or diagnostics. */
+    public String v1Subscription(String subscriptionUrl) throws ProviderException {
+        String validated = V1Subscription.validateUrl(subscriptionUrl);
+        Budget budget = new Budget(oneTimeoutMs);
+        try { return requestText("v1vpn", validated, null, null, "subscription", MAX_SUBSCRIPTION_BYTES, budget); }
+        finally { budget.close(); }
+    }
     public JSONObject octo(Map<String, String> form, String stage) throws ProviderException {
         try {
             StringBuilder body = new StringBuilder();
@@ -225,6 +233,63 @@ public class ProviderHttp {
         finally { if (connection != null) { budget.connection.compareAndSet(connection, null); connection.disconnect(); } }
     }
 
+    private String requestText(String provider, String url, String body, String contentType, String stage, int limit,
+                               Budget budget) throws ProviderException {
+        HttpURLConnection connection = null;
+        try {
+            budget.check(stage);
+            connection = connections.open(new URL(url));
+            if (!(connection instanceof HttpsURLConnection) || !url.equals(connection.getURL().toString())) throw new ProviderException("INVALID_RESPONSE", stage);
+            budget.connection.set(connection); budget.check(stage);
+            connection.setInstanceFollowRedirects(false); connection.setUseCaches(false);
+            connection.setConnectTimeout(Math.min(20000, budget.remaining(stage)));
+            connection.setReadTimeout(Math.min(20000, budget.remaining(stage)));
+            connection.setRequestMethod(body == null ? "GET" : "POST");
+            connection.setRequestProperty("Accept", provider.equals("v1vpn") ? "text/plain, application/yaml" : "application/json");
+            connection.setRequestProperty("User-Agent", "Autopilot/" + (provider.equals("v1vpn") ? "V1VPN" : "Octohide"));
+            byte[] bytes = body == null ? null : body.getBytes(StandardCharsets.UTF_8);
+            if (bytes != null) {
+                connection.setDoOutput(true); connection.setRequestProperty("Content-Type", contentType);
+                connection.setFixedLengthStreamingMode(bytes.length);
+            }
+            connection.connect(); budget.check(stage);
+            if (bytes != null) {
+                try (OutputStream output = connection.getOutputStream()) { budget.check(stage); output.write(bytes); }
+            }
+            connection.setReadTimeout(Math.min(20000, budget.remaining(stage)));
+            int status = connection.getResponseCode(); budget.check(stage);
+            if (status < 100 || status > 599) throw new ProviderException("INVALID_RESPONSE", stage);
+            if (status >= 300 && status <= 399) throw new ProviderException("REDIRECT_REJECTED", stage, status, 0, null);
+            if (status != 200) {
+                String code = status == 429 ? "RATE_LIMITED" : status == 401 ?
+                        (provider.equals("v1vpn") ? "SUBSCRIPTION_UNAVAILABLE" : "AUTH_REQUIRED") :
+                        status == 403 ? "REQUEST_BLOCKED" : "HTTP_ERROR";
+                long retryAt = status == 429 ? retryAt(connection.getHeaderField("Retry-After"), System.currentTimeMillis(), provider.equals("v1vpn") ? 86400 : 365L * 86400) : 0;
+                throw new ProviderException(code, stage, status, retryAt, null);
+            }
+            if (connection.getContentLengthLong() > limit) throw new ProviderException("INVALID_RESPONSE", stage);
+            try (InputStream input = connection.getInputStream(); ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[8192]; int count;
+                while (true) {
+                    connection.setReadTimeout(Math.min(20000, budget.remaining(stage)));
+                    count = input.read(buffer); budget.check(stage);
+                    if (count == -1) break;
+                    if (output.size() + count > limit) throw new ProviderException("INVALID_RESPONSE", stage);
+                    output.write(buffer, 0, count);
+                }
+                String result;
+                try { result = utf8(output.toByteArray()); }
+                catch (CharacterCodingException invalid) { throw new ProviderException("INVALID_RESPONSE", stage); }
+                budget.check(stage); return result;
+            }
+        } catch (ProviderException error) { throw error; }
+        catch (IOException error) {
+            budget.check(stage);
+            throw new ProviderException(error instanceof SocketTimeoutException ? "TIMEOUT" : "NETWORK_ERROR", stage);
+        }
+        catch (Exception ignored) { budget.check(stage); throw new ProviderException("NETWORK_ERROR", stage); }
+        finally { if (connection != null) { budget.connection.compareAndSet(connection, null); connection.disconnect(); } }
+    }
     static String utf8(byte[] bytes) throws CharacterCodingException {
         return StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();

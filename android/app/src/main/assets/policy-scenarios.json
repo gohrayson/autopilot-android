@@ -364,5 +364,1526 @@
         }
       ]
     }
-  ]
+  ],
+  "trafficHistory": {
+    "schemaVersion": 1,
+    "windowMs": 120000,
+    "maxSamples": 120,
+    "maxGapMs": 10000,
+    "description": "Each case starts an empty history. Steps push telemetry unless op is read. repeat/intervalMs advance now and numeric checkedAt by the same offset. Expect uses actual retained samples, measured peak/latest, directional point counts and disconnected segment counts; no zero or sample is inferred.",
+    "cases": [
+      {
+        "id": "unknown-baseline-is-not-measured-idle",
+        "steps": [
+          {
+            "now": 1000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000,
+              "downloadRate": null,
+              "uploadRate": null,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            },
+            "expect": {
+              "sampleCount": 1,
+              "peak": null,
+              "downloadPoints": 0,
+              "uploadPoints": 0,
+              "downloadSegments": 0,
+              "uploadSegments": 0,
+              "latest": null,
+              "samples": [
+                {
+                  "at": 1000,
+                  "down": null,
+                  "up": null,
+                  "breakBefore": true
+                }
+              ]
+            }
+          },
+          {
+            "now": 3000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 3000,
+              "downloadRate": 0,
+              "uploadRate": 0,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            },
+            "expect": {
+              "sampleCount": 2,
+              "peak": 0,
+              "downloadPoints": 1,
+              "uploadPoints": 1,
+              "downloadSegments": 1,
+              "uploadSegments": 1,
+              "latest": 3000,
+              "samples": [
+                {
+                  "at": 1000,
+                  "down": null,
+                  "up": null,
+                  "breakBefore": true
+                },
+                {
+                  "at": 3000,
+                  "down": 0,
+                  "up": 0,
+                  "breakBefore": false
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "directions-have-independent-missing-rate-gaps",
+        "steps": [
+          {
+            "now": 1000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000,
+              "downloadRate": 100,
+              "uploadRate": 10,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 3000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 3000,
+              "downloadRate": null,
+              "uploadRate": 20,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 5000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 5000,
+              "downloadRate": 200,
+              "uploadRate": null,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 7000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 7000,
+              "downloadRate": 300,
+              "uploadRate": 30,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            },
+            "expect": {
+              "sampleCount": 4,
+              "peak": 300,
+              "downloadPoints": 3,
+              "uploadPoints": 3,
+              "downloadSegments": 2,
+              "uploadSegments": 2,
+              "latest": 7000,
+              "samples": [
+                {
+                  "at": 1000,
+                  "down": 100,
+                  "up": 10,
+                  "breakBefore": true
+                },
+                {
+                  "at": 3000,
+                  "down": null,
+                  "up": 20,
+                  "breakBefore": false
+                },
+                {
+                  "at": 5000,
+                  "down": 200,
+                  "up": null,
+                  "breakBefore": false
+                },
+                {
+                  "at": 7000,
+                  "down": 300,
+                  "up": 30,
+                  "breakBefore": false
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "unavailable-missing-and-unknown-phases-add-no-zero-samples",
+        "steps": [
+          {
+            "now": 1000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000,
+              "downloadRate": 100,
+              "uploadRate": 10,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 2000,
+            "traffic": {
+              "phase": "unavailable",
+              "checkedAt": 2000,
+              "downloadRate": 999,
+              "uploadRate": 999
+            },
+            "expect": {
+              "sampleCount": 1,
+              "peak": 100,
+              "downloadPoints": 1,
+              "uploadPoints": 1,
+              "downloadSegments": 1,
+              "uploadSegments": 1,
+              "latest": 1000,
+              "samples": [
+                {
+                  "at": 1000,
+                  "down": 100,
+                  "up": 10,
+                  "breakBefore": true
+                }
+              ]
+            }
+          },
+          {
+            "now": 3000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 3000,
+              "downloadRate": 200,
+              "uploadRate": 20,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 4000,
+            "traffic": {
+              "checkedAt": 4000,
+              "downloadRate": 999,
+              "uploadRate": 999
+            }
+          },
+          {
+            "now": 5000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 5000,
+              "downloadRate": 300,
+              "uploadRate": 30,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 6000,
+            "traffic": null
+          },
+          {
+            "now": 7000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 7000,
+              "downloadRate": 400,
+              "uploadRate": 40,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 8000,
+            "traffic": {
+              "phase": "unknown",
+              "checkedAt": 8000,
+              "downloadRate": 999,
+              "uploadRate": 999
+            }
+          },
+          {
+            "now": 9000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 9000,
+              "downloadRate": 500,
+              "uploadRate": 50,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            },
+            "expect": {
+              "sampleCount": 5,
+              "peak": 500,
+              "downloadPoints": 5,
+              "uploadPoints": 5,
+              "downloadSegments": 5,
+              "uploadSegments": 5,
+              "latest": 9000,
+              "samples": [
+                {
+                  "at": 1000,
+                  "down": 100,
+                  "up": 10,
+                  "breakBefore": true
+                },
+                {
+                  "at": 3000,
+                  "down": 200,
+                  "up": 20,
+                  "breakBefore": true
+                },
+                {
+                  "at": 5000,
+                  "down": 300,
+                  "up": 30,
+                  "breakBefore": true
+                },
+                {
+                  "at": 7000,
+                  "down": 400,
+                  "up": 40,
+                  "breakBefore": true
+                },
+                {
+                  "at": 9000,
+                  "down": 500,
+                  "up": 50,
+                  "breakBefore": true
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "future-stale-missing-and-malformed-timestamps-are-not-observations",
+        "steps": [
+          {
+            "now": 1000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000,
+              "downloadRate": 10,
+              "uploadRate": 1,
+              "sessionDownload": 10,
+              "sessionUpload": 10
+            }
+          },
+          {
+            "now": 2000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 2001,
+              "downloadRate": 999,
+              "uploadRate": 999,
+              "sessionDownload": 999,
+              "sessionUpload": 999
+            }
+          },
+          {
+            "now": 2000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000000,
+              "downloadRate": 999,
+              "uploadRate": 999,
+              "sessionDownload": 999,
+              "sessionUpload": 999
+            }
+          },
+          {
+            "now": 2000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": "2000",
+              "downloadRate": 999,
+              "uploadRate": 999,
+              "sessionDownload": 999,
+              "sessionUpload": 999
+            }
+          },
+          {
+            "now": 2000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1.5,
+              "downloadRate": 999,
+              "uploadRate": 999,
+              "sessionDownload": 999,
+              "sessionUpload": 999
+            }
+          },
+          {
+            "now": 2000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": null,
+              "downloadRate": 999,
+              "uploadRate": 999,
+              "sessionDownload": 999,
+              "sessionUpload": 999
+            }
+          },
+          {
+            "now": 2000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 0,
+              "downloadRate": 999,
+              "uploadRate": 999,
+              "sessionDownload": 999,
+              "sessionUpload": 999
+            }
+          },
+          {
+            "now": 2000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": -1,
+              "downloadRate": 999,
+              "uploadRate": 999,
+              "sessionDownload": 999,
+              "sessionUpload": 999
+            }
+          },
+          {
+            "now": 2000,
+            "traffic": {
+              "phase": "available",
+              "downloadRate": 999,
+              "uploadRate": 999
+            }
+          },
+          {
+            "now": 3000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 3000,
+              "downloadRate": 20,
+              "uploadRate": 2,
+              "sessionDownload": 20,
+              "sessionUpload": 20
+            },
+            "expect": {
+              "sampleCount": 2,
+              "peak": 20,
+              "downloadPoints": 2,
+              "uploadPoints": 2,
+              "downloadSegments": 2,
+              "uploadSegments": 2,
+              "latest": 3000,
+              "samples": [
+                {
+                  "at": 1000,
+                  "down": 10,
+                  "up": 1,
+                  "breakBefore": true
+                },
+                {
+                  "at": 3000,
+                  "down": 20,
+                  "up": 2,
+                  "breakBefore": true
+                }
+              ]
+            }
+          },
+          {
+            "now": 124001,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000,
+              "downloadRate": 999,
+              "uploadRate": 999,
+              "sessionDownload": 999,
+              "sessionUpload": 999
+            },
+            "expect": {
+              "sampleCount": 0,
+              "peak": null,
+              "downloadPoints": 0,
+              "uploadPoints": 0,
+              "downloadSegments": 0,
+              "uploadSegments": 0,
+              "latest": null,
+              "samples": []
+            }
+          }
+        ]
+      },
+      {
+        "id": "duplicate-and-out-of-order-counter-regressions-do-not-reset",
+        "steps": [
+          {
+            "now": 1000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000,
+              "downloadRate": 10,
+              "uploadRate": 1,
+              "sessionDownload": 100,
+              "sessionUpload": 100
+            }
+          },
+          {
+            "now": 3000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 3000,
+              "downloadRate": 20,
+              "uploadRate": 2,
+              "sessionDownload": 200,
+              "sessionUpload": 200
+            }
+          },
+          {
+            "now": 3000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 3000,
+              "downloadRate": 999,
+              "uploadRate": 999,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 3000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 2000,
+              "downloadRate": 999,
+              "uploadRate": 999,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 5000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 5000,
+              "downloadRate": 30,
+              "uploadRate": 3,
+              "sessionDownload": 300,
+              "sessionUpload": 300
+            },
+            "expect": {
+              "sampleCount": 3,
+              "peak": 30,
+              "downloadPoints": 3,
+              "uploadPoints": 3,
+              "downloadSegments": 1,
+              "uploadSegments": 1,
+              "latest": 5000,
+              "samples": [
+                {
+                  "at": 1000,
+                  "down": 10,
+                  "up": 1,
+                  "breakBefore": true
+                },
+                {
+                  "at": 3000,
+                  "down": 20,
+                  "up": 2,
+                  "breakBefore": false
+                },
+                {
+                  "at": 5000,
+                  "down": 30,
+                  "up": 3,
+                  "breakBefore": false
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "download-session-counter-regression-starts-new-history",
+        "steps": [
+          {
+            "now": 1000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000,
+              "downloadRate": 10,
+              "uploadRate": 1,
+              "sessionDownload": 100,
+              "sessionUpload": 100
+            }
+          },
+          {
+            "now": 3000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 3000,
+              "downloadRate": 20,
+              "uploadRate": 2,
+              "sessionDownload": 0,
+              "sessionUpload": 110
+            },
+            "expect": {
+              "sampleCount": 1,
+              "peak": 20,
+              "downloadPoints": 1,
+              "uploadPoints": 1,
+              "downloadSegments": 1,
+              "uploadSegments": 1,
+              "latest": 3000,
+              "samples": [
+                {
+                  "at": 3000,
+                  "down": 20,
+                  "up": 2,
+                  "breakBefore": true
+                }
+              ]
+            }
+          },
+          {
+            "now": 5000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 5000,
+              "downloadRate": 30,
+              "uploadRate": 3,
+              "sessionDownload": 10,
+              "sessionUpload": 120
+            },
+            "expect": {
+              "sampleCount": 2,
+              "peak": 30,
+              "downloadPoints": 2,
+              "uploadPoints": 2,
+              "downloadSegments": 1,
+              "uploadSegments": 1,
+              "latest": 5000,
+              "samples": [
+                {
+                  "at": 3000,
+                  "down": 20,
+                  "up": 2,
+                  "breakBefore": true
+                },
+                {
+                  "at": 5000,
+                  "down": 30,
+                  "up": 3,
+                  "breakBefore": false
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "upload-session-counter-regression-starts-new-history",
+        "steps": [
+          {
+            "now": 1000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000,
+              "downloadRate": 10,
+              "uploadRate": 1,
+              "sessionDownload": 100,
+              "sessionUpload": 100
+            }
+          },
+          {
+            "now": 3000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 3000,
+              "downloadRate": 20,
+              "uploadRate": 2,
+              "sessionDownload": 110,
+              "sessionUpload": 0
+            },
+            "expect": {
+              "sampleCount": 1,
+              "peak": 20,
+              "downloadPoints": 1,
+              "uploadPoints": 1,
+              "downloadSegments": 1,
+              "uploadSegments": 1,
+              "latest": 3000,
+              "samples": [
+                {
+                  "at": 3000,
+                  "down": 20,
+                  "up": 2,
+                  "breakBefore": true
+                }
+              ]
+            }
+          },
+          {
+            "now": 5000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 5000,
+              "downloadRate": 30,
+              "uploadRate": 3,
+              "sessionDownload": 120,
+              "sessionUpload": 10
+            },
+            "expect": {
+              "sampleCount": 2,
+              "peak": 30,
+              "downloadPoints": 2,
+              "uploadPoints": 2,
+              "downloadSegments": 1,
+              "uploadSegments": 1,
+              "latest": 5000,
+              "samples": [
+                {
+                  "at": 3000,
+                  "down": 20,
+                  "up": 2,
+                  "breakBefore": true
+                },
+                {
+                  "at": 5000,
+                  "down": 30,
+                  "up": 3,
+                  "breakBefore": false
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "stopped-idle-to-available-resets-even-zero-to-zero-counters",
+        "steps": [
+          {
+            "now": 1000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000,
+              "downloadRate": 0,
+              "uploadRate": 0,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 2000,
+            "traffic": {
+              "phase": "idle",
+              "code": "STOPPED",
+              "checkedAt": 1000,
+              "downloadRate": 999,
+              "uploadRate": 999
+            },
+            "expect": {
+              "sampleCount": 1,
+              "peak": 0,
+              "downloadPoints": 1,
+              "uploadPoints": 1,
+              "downloadSegments": 1,
+              "uploadSegments": 1,
+              "latest": 1000,
+              "samples": [
+                {
+                  "at": 1000,
+                  "down": 0,
+                  "up": 0,
+                  "breakBefore": true
+                }
+              ]
+            }
+          },
+          {
+            "now": 3000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 3000,
+              "downloadRate": null,
+              "uploadRate": null,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            },
+            "expect": {
+              "sampleCount": 1,
+              "peak": null,
+              "downloadPoints": 0,
+              "uploadPoints": 0,
+              "downloadSegments": 0,
+              "uploadSegments": 0,
+              "latest": null,
+              "samples": [
+                {
+                  "at": 3000,
+                  "down": null,
+                  "up": null,
+                  "breakBefore": true
+                }
+              ]
+            }
+          },
+          {
+            "now": 5000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 5000,
+              "downloadRate": 0,
+              "uploadRate": 0,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            },
+            "expect": {
+              "sampleCount": 2,
+              "peak": 0,
+              "downloadPoints": 1,
+              "uploadPoints": 1,
+              "downloadSegments": 1,
+              "uploadSegments": 1,
+              "latest": 5000,
+              "samples": [
+                {
+                  "at": 3000,
+                  "down": null,
+                  "up": null,
+                  "breakBefore": true
+                },
+                {
+                  "at": 5000,
+                  "down": 0,
+                  "up": 0,
+                  "breakBefore": false
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "ten-second-boundary-connects-but-larger-elapsed-gap-does-not",
+        "steps": [
+          {
+            "now": 1000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000,
+              "downloadRate": 10,
+              "uploadRate": 1,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 11000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 11000,
+              "downloadRate": 20,
+              "uploadRate": 2,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 21001,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 21001,
+              "downloadRate": 30,
+              "uploadRate": 3,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            },
+            "expect": {
+              "sampleCount": 3,
+              "peak": 30,
+              "downloadPoints": 3,
+              "uploadPoints": 3,
+              "downloadSegments": 2,
+              "uploadSegments": 2,
+              "latest": 21001,
+              "samples": [
+                {
+                  "at": 1000,
+                  "down": 10,
+                  "up": 1,
+                  "breakBefore": true
+                },
+                {
+                  "at": 11000,
+                  "down": 20,
+                  "up": 2,
+                  "breakBefore": false
+                },
+                {
+                  "at": 21001,
+                  "down": 30,
+                  "up": 3,
+                  "breakBefore": true
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "invalid-direction-values-remain-unknown-and-safe-integers-are-exact",
+        "steps": [
+          {
+            "now": 1000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000,
+              "downloadRate": -1,
+              "uploadRate": 1,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 2000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 2000,
+              "downloadRate": 1.5,
+              "uploadRate": 2,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 3000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 3000,
+              "downloadRate": "3",
+              "uploadRate": 3,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 4000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 4000,
+              "downloadRate": 9007199254740992,
+              "uploadRate": 4,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 5000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 5000,
+              "downloadRate": true,
+              "uploadRate": 5,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 6000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 6000,
+              "downloadRate": {},
+              "uploadRate": 6,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 7000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 7000,
+              "downloadRate": null,
+              "uploadRate": 7,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 8000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 8000,
+              "downloadRate": 8,
+              "uploadRate": -1,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 9000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 9000,
+              "downloadRate": 9,
+              "uploadRate": "9",
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 10000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 10000,
+              "downloadRate": 10,
+              "uploadRate": 1.5,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 11000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 11000,
+              "downloadRate": 11,
+              "uploadRate": 9007199254740992,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 12000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 12000,
+              "downloadRate": 12,
+              "uploadRate": null,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 13000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 13000,
+              "downloadRate": 9007199254740991,
+              "uploadRate": 9007199254740991,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            },
+            "expect": {
+              "sampleCount": 13,
+              "peak": 9007199254740991,
+              "downloadPoints": 6,
+              "uploadPoints": 8,
+              "downloadSegments": 1,
+              "uploadSegments": 2,
+              "latest": 13000,
+              "samples": [
+                {
+                  "at": 1000,
+                  "down": null,
+                  "up": 1,
+                  "breakBefore": true
+                },
+                {
+                  "at": 2000,
+                  "down": null,
+                  "up": 2,
+                  "breakBefore": false
+                },
+                {
+                  "at": 3000,
+                  "down": null,
+                  "up": 3,
+                  "breakBefore": false
+                },
+                {
+                  "at": 4000,
+                  "down": null,
+                  "up": 4,
+                  "breakBefore": false
+                },
+                {
+                  "at": 5000,
+                  "down": null,
+                  "up": 5,
+                  "breakBefore": false
+                },
+                {
+                  "at": 6000,
+                  "down": null,
+                  "up": 6,
+                  "breakBefore": false
+                },
+                {
+                  "at": 7000,
+                  "down": null,
+                  "up": 7,
+                  "breakBefore": false
+                },
+                {
+                  "at": 8000,
+                  "down": 8,
+                  "up": null,
+                  "breakBefore": false
+                },
+                {
+                  "at": 9000,
+                  "down": 9,
+                  "up": null,
+                  "breakBefore": false
+                },
+                {
+                  "at": 10000,
+                  "down": 10,
+                  "up": null,
+                  "breakBefore": false
+                },
+                {
+                  "at": 11000,
+                  "down": 11,
+                  "up": null,
+                  "breakBefore": false
+                },
+                {
+                  "at": 12000,
+                  "down": 12,
+                  "up": null,
+                  "breakBefore": false
+                },
+                {
+                  "at": 13000,
+                  "down": 9007199254740991,
+                  "up": 9007199254740991,
+                  "breakBefore": false
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "invalid-session-counters-do-not-trigger-reset-or-erase-baseline",
+        "steps": [
+          {
+            "now": 1000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000,
+              "downloadRate": 10,
+              "uploadRate": 1,
+              "sessionDownload": 100,
+              "sessionUpload": 100
+            }
+          },
+          {
+            "now": 3000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 3000,
+              "downloadRate": 20,
+              "uploadRate": 2,
+              "sessionDownload": "0",
+              "sessionUpload": null
+            }
+          },
+          {
+            "now": 5000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 5000,
+              "downloadRate": 30,
+              "uploadRate": 3,
+              "sessionDownload": 110,
+              "sessionUpload": 110
+            },
+            "expect": {
+              "sampleCount": 3,
+              "peak": 30,
+              "downloadPoints": 3,
+              "uploadPoints": 3,
+              "downloadSegments": 1,
+              "uploadSegments": 1,
+              "latest": 5000,
+              "samples": [
+                {
+                  "at": 1000,
+                  "down": 10,
+                  "up": 1,
+                  "breakBefore": true
+                },
+                {
+                  "at": 3000,
+                  "down": 20,
+                  "up": 2,
+                  "breakBefore": false
+                },
+                {
+                  "at": 5000,
+                  "down": 30,
+                  "up": 3,
+                  "breakBefore": false
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "time-window-is-inclusive-and-unavailable-push-prunes-expired-memory",
+        "steps": [
+          {
+            "now": 1000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000,
+              "downloadRate": 10,
+              "uploadRate": 1,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "now": 121000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 121000,
+              "downloadRate": 20,
+              "uploadRate": 2,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            },
+            "expect": {
+              "sampleCount": 2,
+              "peak": 20,
+              "downloadPoints": 2,
+              "uploadPoints": 2,
+              "downloadSegments": 2,
+              "uploadSegments": 2,
+              "latest": 121000,
+              "samples": [
+                {
+                  "at": 1000,
+                  "down": 10,
+                  "up": 1,
+                  "breakBefore": true
+                },
+                {
+                  "at": 121000,
+                  "down": 20,
+                  "up": 2,
+                  "breakBefore": true
+                }
+              ]
+            }
+          },
+          {
+            "op": "read",
+            "now": 121001,
+            "expect": {
+              "sampleCount": 1,
+              "peak": 20,
+              "downloadPoints": 1,
+              "uploadPoints": 1,
+              "downloadSegments": 1,
+              "uploadSegments": 1,
+              "latest": 121000,
+              "samples": [
+                {
+                  "at": 121000,
+                  "down": 20,
+                  "up": 2,
+                  "breakBefore": true
+                }
+              ]
+            }
+          },
+          {
+            "now": 241001,
+            "traffic": {
+              "phase": "unavailable"
+            },
+            "expect": {
+              "sampleCount": 0,
+              "peak": null,
+              "downloadPoints": 0,
+              "uploadPoints": 0,
+              "downloadSegments": 0,
+              "uploadSegments": 0,
+              "latest": null,
+              "samples": []
+            }
+          },
+          {
+            "op": "read",
+            "now": 121000,
+            "expect": {
+              "sampleCount": 0,
+              "peak": null,
+              "downloadPoints": 0,
+              "uploadPoints": 0,
+              "downloadSegments": 0,
+              "uploadSegments": 0,
+              "latest": null,
+              "samples": []
+            }
+          }
+        ]
+      },
+      {
+        "id": "sample-cap-bounds-dense-input-and-reads-prune-stored-history",
+        "steps": [
+          {
+            "now": 1000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000,
+              "downloadRate": 50,
+              "uploadRate": 5,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            },
+            "repeat": 125,
+            "intervalMs": 1,
+            "expect": {
+              "sampleCount": 120,
+              "firstAt": 1005,
+              "lastAt": 1124,
+              "peak": 50,
+              "downloadPoints": 120,
+              "uploadPoints": 120,
+              "downloadSegments": 1,
+              "uploadSegments": 1,
+              "latest": 1124,
+              "firstSample": {
+                "at": 1005,
+                "down": 50,
+                "up": 5,
+                "breakBefore": false
+              },
+              "lastSample": {
+                "at": 1124,
+                "down": 50,
+                "up": 5,
+                "breakBefore": false
+              }
+            }
+          },
+          {
+            "op": "read",
+            "now": 1100,
+            "expect": {
+              "sampleCount": 96,
+              "firstAt": 1005,
+              "lastAt": 1100,
+              "peak": 50,
+              "downloadPoints": 96,
+              "uploadPoints": 96,
+              "downloadSegments": 1,
+              "uploadSegments": 1,
+              "latest": 1100,
+              "firstSample": {
+                "at": 1005,
+                "down": 50,
+                "up": 5,
+                "breakBefore": false
+              },
+              "lastSample": {
+                "at": 1100,
+                "down": 50,
+                "up": 5,
+                "breakBefore": false
+              }
+            }
+          },
+          {
+            "op": "read",
+            "now": 1124,
+            "expect": {
+              "sampleCount": 120,
+              "firstAt": 1005,
+              "lastAt": 1124,
+              "peak": 50,
+              "downloadPoints": 120,
+              "uploadPoints": 120,
+              "downloadSegments": 1,
+              "uploadSegments": 1,
+              "latest": 1124,
+              "firstSample": {
+                "at": 1005,
+                "down": 50,
+                "up": 5,
+                "breakBefore": false
+              },
+              "lastSample": {
+                "at": 1124,
+                "down": 50,
+                "up": 5,
+                "breakBefore": false
+              }
+            }
+          },
+          {
+            "op": "read",
+            "now": 121125,
+            "expect": {
+              "sampleCount": 0,
+              "peak": null,
+              "downloadPoints": 0,
+              "uploadPoints": 0,
+              "downloadSegments": 0,
+              "uploadSegments": 0,
+              "latest": null,
+              "samples": []
+            }
+          },
+          {
+            "op": "read",
+            "now": 1124,
+            "expect": {
+              "sampleCount": 0,
+              "peak": null,
+              "downloadPoints": 0,
+              "uploadPoints": 0,
+              "downloadSegments": 0,
+              "uploadSegments": 0,
+              "latest": null,
+              "samples": []
+            }
+          }
+        ]
+      },
+      {
+        "id": "clock-rollback-hides-future-history-without-fabricating-samples",
+        "steps": [
+          {
+            "now": 3000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 3000,
+              "downloadRate": 100,
+              "uploadRate": 10,
+              "sessionDownload": 0,
+              "sessionUpload": 0
+            }
+          },
+          {
+            "op": "read",
+            "now": 2000,
+            "expect": {
+              "sampleCount": 0,
+              "peak": null,
+              "downloadPoints": 0,
+              "uploadPoints": 0,
+              "downloadSegments": 0,
+              "uploadSegments": 0,
+              "latest": null,
+              "samples": []
+            }
+          },
+          {
+            "op": "read",
+            "now": 3000,
+            "expect": {
+              "sampleCount": 1,
+              "peak": 100,
+              "downloadPoints": 1,
+              "uploadPoints": 1,
+              "downloadSegments": 1,
+              "uploadSegments": 1,
+              "latest": 3000,
+              "samples": [
+                {
+                  "at": 3000,
+                  "down": 100,
+                  "up": 10,
+                  "breakBefore": true
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "id": "stale-telemetry-breaks-lines-between-current-observations",
+        "steps": [
+          {
+            "now": 200000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 200000,
+              "downloadRate": 100,
+              "uploadRate": 10,
+              "sessionDownload": 100,
+              "sessionUpload": 100
+            }
+          },
+          {
+            "now": 201000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 1000,
+              "downloadRate": 999,
+              "uploadRate": 999,
+              "sessionDownload": 999,
+              "sessionUpload": 999
+            }
+          },
+          {
+            "now": 202000,
+            "traffic": {
+              "phase": "available",
+              "checkedAt": 202000,
+              "downloadRate": 200,
+              "uploadRate": 20,
+              "sessionDownload": 200,
+              "sessionUpload": 200
+            },
+            "expect": {
+              "sampleCount": 2,
+              "peak": 200,
+              "downloadPoints": 2,
+              "uploadPoints": 2,
+              "downloadSegments": 2,
+              "uploadSegments": 2,
+              "latest": 202000,
+              "samples": [
+                {
+                  "at": 200000,
+                  "down": 100,
+                  "up": 10,
+                  "breakBefore": true
+                },
+                {
+                  "at": 202000,
+                  "down": 200,
+                  "up": 20,
+                  "breakBefore": true
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  }
 }

@@ -17,6 +17,8 @@ const REPO_ROOT = path.resolve(__dirname, '../..');
 const MAX_APK = 200 * 1024 * 1024;
 const MAX_WINDOWS = 512 * 1024 * 1024;
 const MAX_GEO = 12 * 1024 * 1024;
+const MAX_SOURCE_ZIP = 192 * 1024 * 1024;
+const { validateNativeManifest, readNativePin, verifyNativeFile, verifyNativeArtifacts, MAX_NATIVE_SOURCE, NATIVE_MANIFEST, NATIVE_PATCH } = require('./verify-native-artifacts.cjs');
 const GEO_ASSET = 'android/app/src/main/assets/geoip.metadb';
 const GEO_MANIFEST = 'android/app/src/main/assets/geoip-manifest.json';
 const PRODUCT_CONTRACT = 'android/app/src/main/assets/product-contract.json';
@@ -148,7 +150,9 @@ function findTools(root) {
 // The exporter excludes these names too. Rejecting them here prevents accidental
 // publication even when someone supplies a hand-made source archive.
 function verifySourceZip(bytes, version, readLocal) {
-  if (bytes.length > 40 * 1024 * 1024) fail('Source ZIP exceeds the clean source limit.');
+  if (bytes.length > MAX_SOURCE_ZIP) fail('Source ZIP exceeds the clean source limit.');
+  const native = readNativePin(readLocal).manifest;
+  const nativeSource = 'android/native/' + native.source.file;
   let end = -1;
   for (let at = bytes.length - 22; at >= Math.max(0, bytes.length - 65557); at--) {
     if (bytes.readUInt32LE(at) === 0x06054b50 && at + 22 + bytes.readUInt16LE(at + 20) === bytes.length) { end = at; break; }
@@ -168,9 +172,9 @@ function verifySourceZip(bytes, version, readLocal) {
     const localOffset = bytes.readUInt32LE(at + 42);
     const next = at + 46 + length + extra + comment;
     const name = bytes.subarray(at + 46, at + 46 + length).toString('utf8');
-    if ([GEO_ASSET, GEO_MANIFEST].some(expected => name.toLowerCase() === expected && name !== expected)) fail('Unexpected source geodata path casing.');
-    const entryLimit = name === GEO_ASSET ? MAX_GEO : 4 * 1024 * 1024;
-    if (next > end || flags & 1 || ![0, 8].includes(method) || size > entryLimit || (total += size) > 40 * 1024 * 1024) fail('Unsafe source ZIP entry.');
+    if ([GEO_ASSET, GEO_MANIFEST, NATIVE_MANIFEST, NATIVE_PATCH, nativeSource].some(expected => name.toLowerCase() === expected.toLowerCase() && name !== expected)) fail('Unexpected pinned source path casing.');
+    const entryLimit = name === GEO_ASSET ? MAX_GEO : name === nativeSource ? MAX_NATIVE_SOURCE : 4 * 1024 * 1024;
+    if (next > end || flags & 1 || ![0, 8].includes(method) || size > entryLimit || (total += size) > MAX_SOURCE_ZIP) fail('Unsafe source ZIP entry.');
     if (!name.startsWith('android/') || name.includes('\\') || name.split('/').some(part => !part || part === '.' || part === '..') || names.has(name.toLowerCase()) || /(?:^|\/)(?:build|\.gradle|\.data|\.git|node_modules)(?:\/|$)|(?:^|\/)local\.properties$|\.(?:aar|jks|keystore|enc|dpapi|log|apk|pem|p12|pfx)$|(?:^|\/)(?:\.env(?:\..*)?|settings\.json|credentials[^/]*|diagnostics[^/]*|probe-ready)$/i.test(name)) fail('Private, duplicate or unexpected file in source ZIP.');
     names.add(name.toLowerCase());
     if (localOffset + 30 > bytes.length || bytes.readUInt32LE(localOffset) !== 0x04034b50) fail('Invalid source ZIP local header.');
@@ -183,11 +187,13 @@ function verifySourceZip(bytes, version, readLocal) {
     const local = readLocal(name);
     if (!local || !Buffer.from(local).equals(content)) fail(`Source ZIP is stale or contains an unknown file: ${name}. Regenerate it with package-source.ps1.`);
     if (name === GEO_ASSET) { const pinned = pinnedGeo(readLocal); if (size !== pinned.size || sha256(content) !== pinned.sha256) fail('Source ZIP geodata differs from the pinned manifest.'); }
+    if (name === nativeSource) verifyNativeFile(content, native.source, 'corresponding source in source ZIP');
     if (name === 'android/app/build.gradle' && JSON.stringify(parseVersion(content.toString('utf8'))) !== JSON.stringify(version)) fail('Source ZIP version does not match the release.');
     at = next;
   }
   if (at !== end || !names.has('android/app/build.gradle') || !names.has('android/app/src/main/java/app/autopilot/android/vpnengine.java')) fail('Source ZIP is missing the Android application sources.');
   if ((unifiedVersion(version.versionName) || names.has(GEO_ASSET.toLowerCase())) && (!names.has(GEO_ASSET.toLowerCase()) || !names.has(GEO_MANIFEST.toLowerCase()))) fail('Unified source ZIP must include pinned geodata and its manifest.');
+  if (![NATIVE_MANIFEST, NATIVE_PATCH, nativeSource].every(name => names.has(name.toLowerCase()))) fail('Source ZIP must include the pinned native manifest, patch and complete corresponding source archive.');
   return names.size;
 }
 
@@ -205,6 +211,7 @@ function prepareRelease({ root = REPO_ROOT, notes = '', now, verifyApk, read = f
     verifyApkMetadata(runFile(tools.java, ['-jar', tools.signer, 'verify', '--verbose', '--print-certs', apkPath]), runFile(tools.aapt, ['dump', 'badging', apkPath]), version);
   }
   const source = read(path.join(root, 'dist/android', sourceName));
+  const native = verifyNativeArtifacts(name => read(path.join(root, ...name.split('/'))), { includeSource: true, includeWindows: true });
   const sourceEntries = verifySourceZip(source, version, name => { try { return read(path.join(root, ...name.split('/'))); } catch { return null; } });
   // Stable across draft retries, without writing mutable manifest files locally.
   const publishedAt = (now || new Date(fs.statSync(apkPath).mtimeMs)).toISOString();
@@ -214,6 +221,8 @@ function prepareRelease({ root = REPO_ROOT, notes = '', now, verifyApk, read = f
     { name: apkName, bytes: apk, type: 'application/vnd.android.package-archive' },
     { name: 'latest.json', bytes: manifestBytes, type: 'application/json' },
     { name: sourceName, bytes: source, type: 'application/zip' },
+    { name: native.manifest.android.file, bytes: native.aar, type: 'application/octet-stream' },
+    { name: native.manifest.android.file + '.sha256', bytes: Buffer.from(`${native.manifest.android.sha256}  ${native.manifest.android.file}\n`), type: 'text/plain' },
   ];
   let windowsManifest;
   if (unifiedVersion(version.versionName)) {
@@ -337,5 +346,5 @@ async function main(args = process.argv.slice(2)) {
   process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
 }
 
-module.exports = { parseVersion, validateManifest, validateWindowsManifest, verifyUnifiedMetadata, verifyWindowsExecutable, verifyApkMetadata, verifySourceZip, prepareRelease, credentials, trustedApiUrl, trustedUploadUrl, createGitHubApi, verifyAsset, publishRelease, parseArgs, main, CERTIFICATE };
+module.exports = { validateNativeManifest, readNativePin, verifyNativeFile, verifyNativeArtifacts, parseVersion, validateManifest, validateWindowsManifest, verifyUnifiedMetadata, verifyWindowsExecutable, verifyApkMetadata, verifySourceZip, prepareRelease, credentials, trustedApiUrl, trustedUploadUrl, createGitHubApi, verifyAsset, publishRelease, parseArgs, main, CERTIFICATE };
 if (require.main === module) main().catch(error => { process.stderr.write(`Release publisher: ${error.message}\n`); process.exitCode = 1; });

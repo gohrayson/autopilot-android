@@ -33,7 +33,7 @@ public final class ProviderRepository {
     private final ProviderHttp http;
     private final Clock clock;
     private final Sleeper sleeper;
-    private final State one = new State("onevpn"), octo = new State("octohide"), imported = new State("import");
+    private final State one = new State("onevpn"), v1 = new State("v1vpn"), octo = new State("octohide"), imported = new State("import");
     private OctoClient octoClient;
     private final Map<String, PendingWrite> pendingWrites = new HashMap<>();
     private volatile List<Node> publishedNodes = Collections.emptyList();
@@ -47,6 +47,7 @@ public final class ProviderRepository {
     private static final class State {
         final String provider;
         JSONObject session, pendingSession, account, diagnostic;
+        JSONObject skipReasons = new JSONObject(); int skippedCount; volatile long generation;
         List<Node> nodes = new ArrayList<>();
         JSONArray regions = new JSONArray(), exports = new JSONArray();
         final Set<Integer> failedRegions = new HashSet<>();
@@ -68,7 +69,7 @@ public final class ProviderRepository {
 
     ProviderRepository(SecureStore store, ProviderHttp http, Clock clock, Sleeper sleeper) {
         this.store = store; this.http = http; this.clock = clock; this.sleeper = sleeper;
-        for (State state : Arrays.asList(one, octo, imported)) {
+        for (State state : Arrays.asList(one, v1, octo, imported)) {
             try { restore(state, store.load(state.provider)); }
             catch (Exception ignored) {
                 state.session = null; state.pendingSession = null; state.account = null; state.nodes.clear();
@@ -92,7 +93,7 @@ public final class ProviderRepository {
      * retain their separate targeted scheduler. The deadline is durable before HTTP. */
     public void refreshCatalogsForRecovery(String reason,List<String> preferred,BooleanSupplier active){
         AccountRecoveryPolicy policy=new AccountRecoveryPolicy();policy.reason(reason);
-        for(State state:Arrays.asList(one,octo)){
+        for(State state:Arrays.asList(one,v1,octo)){
             if(!active.getAsBoolean())break;
             if(state.session==null&&state.pendingSession==null||state==octo&&(state.session==null||state.session.optString("sid").isEmpty())){state.recoveryPhase="idle";continue;}
             state.recoveryReason=reason;
@@ -111,7 +112,7 @@ public final class ProviderRepository {
                 state.recoveryPhase="pending";save(state);publish();
                 if(!active.getAsBoolean()){state.recoveryPhase="cooldown";publish();break;}
                 state.recoveryPhase="refreshing";publish();
-                if(state==one)refreshOne(false);else refreshOcto(preferred,null,true);
+                if(state==one)refreshOne(false);else if(state==v1)refreshV1(false);else refreshOcto(preferred,null,true);
                 state.recoveryPhase=before.equals(nodeIdentity(state.nodes))?"unchanged":"retesting";
             }catch(ProviderException failure){state.recoveryPhase="error";if(!failure.code.equals(state.code)){failState(state,failure,"refresh");try{persistFailure(state,failure);}catch(ProviderException storage){/* Existing pending-write barrier retains the cooldown. */}}}
             catch(RuntimeException failure){state.recoveryPhase="error";ProviderException safe=new ProviderException("INVALID_RESPONSE","refresh");failState(state,safe,"refresh");try{persistFailure(state,safe);}catch(ProviderException storage){/* Existing pending-write barrier retains the cooldown. */}}
@@ -123,15 +124,28 @@ public final class ProviderRepository {
 
     /** A selected node's later real HTTPS proof completes the visible retest phase. */
     void recoveryQualified(String provider,String name,long verifiedAt){
-        State state="onevpn".equals(provider)?one:"octohide".equals(provider)?octo:null;
+        State state="onevpn".equals(provider)?one:"v1vpn".equals(provider)?v1:"octohide".equals(provider)?octo:null;
         if(state==null||!"retesting".equals(state.recoveryPhase)||verifiedAt<state.recoveryLastAt||!name.equals(currentNodeName))return;
         if(state.nodes.stream().noneMatch(node->node.name.equals(name)))return;
         state.recoveryPhase="idle";publish();
     }
 
+    /** Replaces the subscription only after its non-empty parsed catalog is securely committed. */
+    public void configureV1Vpn(String subscriptionUrl) throws ProviderException {
+        String url = V1Subscription.validateUrl(subscriptionUrl);
+        State state = v1; long generation;
+        synchronized (state) {
+            if ("RATE_LIMITED".equals(state.retryCode) && state.retryAt > clock.now()) throw cooldown(state);
+            generation = ++state.generation; state.phase = "configuring"; state.error = null; state.code = null;
+        }
+        publish();
+        fetchV1(url, generation, true);
+    }
+
+    /** OneVPN and Octohide keep independent account sessions; V1VPN uses its URL configuration flow. */
     public void login(String provider, String email, String password, List<String> preferred) throws ProviderException {
         State state = state(provider);
-        if (state == imported) throw new ProviderException("UNKNOWN_PROVIDER", "login-request");
+        if (state == imported || state == v1) throw new ProviderException("UNKNOWN_PROVIDER", "login-request");
         int max = provider.equals("onevpn") ? 1024 : 4096;
         if (NodeParser.strictText(email, 320) == null || password == null || password.isEmpty() || password.length() > max || password.indexOf('\0') >= 0)
             throw new ProviderException("INVALID_INPUT", "login-request");
@@ -180,17 +194,17 @@ public final class ProviderRepository {
         if (state.retryAt > clock.now() || (state == octo && state.nextRefreshAt > clock.now())) { publish(); return; }
         if (state.session == null && state.pendingSession == null) return;
         if (state == octo && state.session.optString("sid").isEmpty()) return; // Requires explicit sign-in, not anonymous retries.
-        if (state == one) refreshOne(false); else refreshOcto(preferred, null);
+        if (state == one) refreshOne(false); else if (state == v1) refreshV1(false); else refreshOcto(preferred, null);
     }
 
     /** One failing account never prevents the other provider's independent due refresh. */
     public void refreshDue(List<String> preferred) throws ProviderException {
         ProviderException first = null;
-        for (State state : Arrays.asList(one, octo, imported)) {
+        for (State state : Arrays.asList(one, v1, octo, imported)) {
             try { retryWrite(state, false); }
             catch (ProviderException error) { if (first == null) first = error; }
         }
-        for (State state : Arrays.asList(one, octo)) {
+        for (State state : Arrays.asList(one, v1, octo)) {
             if (pendingWrites.containsKey(state.provider)) continue;
             if ((state.session == null && state.pendingSession == null) || state.retryAt > clock.now() || state.nextRefreshAt > clock.now()) continue;
             if (state == octo && state.session.optString("sid").isEmpty()) continue;
@@ -223,6 +237,9 @@ public final class ProviderRepository {
 
     public void logout(String provider) throws ProviderException {
         State state = state(provider);
+        synchronized (state) {
+        state.generation++; pendingWrites.remove(state.provider);
+        state.skippedCount = 0; state.skipReasons = new JSONObject();
         state.recoveryPhase="idle";
         state.session = null; state.pendingSession = null; state.account = null;
         state.nodes = new ArrayList<>(); state.exports = new JSONArray(); state.regions = new JSONArray();
@@ -240,6 +257,7 @@ public final class ProviderRepository {
             preventResurrection(state); failState(state, error, "logout"); publish(); throw error;
         }
         publish();
+        }
     }
 
     public void importConfig(String text) throws ProviderException {
@@ -336,6 +354,51 @@ public final class ProviderRepository {
 
     private long oneNextRefresh(JSONObject session) { return Math.max(clock.now() + 60000, Math.min(clock.now() + 900000, session.optLong("expiresAt") - 60000)); }
     private static boolean terminalOne(ProviderException error) { return Arrays.asList("AUTH_REQUIRED", "SESSION_EXPIRED", "ACCOUNT_EXPIRED").contains(error.code); }
+
+    private void refreshV1(boolean configured) throws ProviderException {
+        State state = v1;
+        if (state.session == null) return;
+        long generation = state.generation;
+        state.phase = "refreshing"; state.error = null; state.code = null; publish();
+        fetchV1(state.session.optString("subscriptionUrl"), generation, configured);
+    }
+
+    private void fetchV1(String url, long generation, boolean configured) throws ProviderException {
+        State state = v1;
+        try {
+            V1Subscription.Result parsed = V1Subscription.parse(http.v1Subscription(url));
+            synchronized (state) {
+                if (state.generation != generation) throw new ProviderException("ABORTED", "subscription");
+                State committed = new State("v1vpn"); committed.session = object("subscriptionUrl", url); committed.nodes = new ArrayList<>(parsed.nodes);
+                committed.recoveryLastAt = state.recoveryLastAt; committed.recoveryNextAt = state.recoveryNextAt; committed.recoveryReason = state.recoveryReason;
+                committed.lastRefresh = clock.now(); committed.nextRefreshAt = clock.now() + DEFAULT_TTL; committed.phase = "ready";
+                committed.skippedCount = parsed.skipped; committed.skipReasons = parsed.diagnostic().optJSONObject("reasons");
+                committed.diagnostic = success("v1vpn", configured ? "configure" : "refresh");
+                put(committed.diagnostic, "parse", parsed.diagnostic());
+                // Candidate data is never queued after a failed write: a failed URL change cannot later take over.
+                store.save(state.provider, snapshot(committed)); pendingWrites.remove(state.provider);
+                state.session = committed.session; state.pendingSession = null; state.account = null; state.nodes = committed.nodes;
+                state.lastRefresh = committed.lastRefresh; state.nextRefreshAt = committed.nextRefreshAt;
+                state.skippedCount = committed.skippedCount; state.skipReasons = committed.skipReasons;
+                state.retryAt = 0; state.retryCode = null; state.phase = "ready"; state.error = null; state.code = null; state.diagnostic = committed.diagnostic;
+            }
+            publish();
+        } catch (ProviderException error) {
+            synchronized (state) {
+                if (state.generation != generation) throw new ProviderException("ABORTED", "subscription");
+                failState(state, error, configured ? "configure" : "refresh"); defer(state, error, 60000);
+                persistFailure(state, error);
+            }
+            publish(); throw error;
+        } catch (Exception ignored) {
+            ProviderException error = new ProviderException("INVALID_RESPONSE", "subscription");
+            synchronized (state) {
+                if (state.generation != generation) throw new ProviderException("ABORTED", "subscription");
+                failState(state, error, configured ? "configure" : "refresh"); defer(state, error, 60000); persistFailure(state, error);
+            }
+            publish(); throw error;
+        }
+    }
 
     private void refreshOcto(List<String> preferred, OctoClient existing) throws ProviderException {
         refreshOcto(preferred,existing,false);
@@ -497,7 +560,7 @@ public final class ProviderRepository {
 
     private static JSONArray trimExports(List<JSONObject> entries, List<String> preferredRaw, int currentRegion) {
         List<String> preferred = preferences(preferredRaw);
-        // Stable sort retains existing exports at equal priority. Country diversity prevents one region monopolising the pool.
+        // Stable sort retains existing exports at equal priority. Country diversity prevents v1 region monopolising the pool.
         entries.sort(Comparator.comparingInt(entry -> rank(entry.optJSONObject("region").optString("country"), preferred)));
         List<JSONObject> chosen = new ArrayList<>(); Set<String> countries = new HashSet<>();
         for (JSONObject entry : entries) if (entry.optJSONObject("region").optInt("id", -1) == currentRegion) {
@@ -538,6 +601,7 @@ public final class ProviderRepository {
 
     private State state(String provider) throws ProviderException {
         if ("onevpn".equals(provider)) return one;
+        if ("v1vpn".equals(provider)) return v1;
         if ("octohide".equals(provider)) return octo;
         if ("import".equals(provider)) return imported;
         throw new ProviderException("UNKNOWN_PROVIDER", "request");
@@ -576,7 +640,7 @@ public final class ProviderRepository {
     }
     private JSONObject success(String provider, String operation) { return object("provider", provider, "operation", operation, "stage", "completed", "outcome", "success", "code", "OK", "at", clock.now()); }
 
-    private void save(State state) throws ProviderException {
+    private JSONObject snapshot(State state) {
         JSONArray nodes = new JSONArray();
         for (Node node : state.nodes) nodes.put(object("config", node.config, "country", node.country));
         JSONArray failed = new JSONArray(), attempts = new JSONArray();
@@ -587,7 +651,13 @@ public final class ProviderRepository {
                 "retryAt", state.retryAt, "retryCode", state.retryCode, "nextRefreshAt", state.nextRefreshAt,
                 "lastRefresh", state.lastRefresh, "metadataAt", state.metadataAt, "lastExportAt", state.lastExportAt,
                 "accountRecovery", object("lastAttemptAt",state.recoveryLastAt,"nextAttemptAt",state.recoveryNextAt,"reason",state.recoveryReason),
-                "ttl", state.ttl, "lastDiagnostic", state.diagnostic, "failedRegions", failed, "exportAttempts", attempts);
+                "ttl", state.ttl, "lastDiagnostic", state.diagnostic, "failedRegions", failed, "exportAttempts", attempts,
+                "skippedCount", state.skippedCount, "skipReasons", state.skipReasons);
+        return data;
+    }
+
+    private void save(State state) throws ProviderException {
+        JSONObject data = snapshot(state);
         try { store.save(state.provider, data); pendingWrites.remove(state.provider); }
         catch (ProviderException error) {
             pendingWrites.put(state.provider, new PendingWrite(cloneJson(data), clock.now() + 30000));
@@ -616,6 +686,12 @@ public final class ProviderRepository {
         state.session = data.optJSONObject("session"); state.pendingSession = data.optJSONObject("pendingSession"); state.account = data.optJSONObject("account");
         if (state == one) {
             validateOneSaved(state.session); validateOneSaved(state.pendingSession);
+        } else if (state == v1) {
+            if (state.session != null) {
+                if (state.session.length() != 1) throw new Exception();
+                V1Subscription.validateUrl(state.session.getString("subscriptionUrl"));
+            }
+            if (state.pendingSession != null || state.account != null) throw new Exception();
         } else if (state == octo && state.session != null) validateOctoSession(state.session);
         if (state == octo) {
             if (data.optJSONArray("regions") != null && data.optJSONArray("regions").length() <= 200) state.regions = data.getJSONArray("regions");
@@ -641,7 +717,10 @@ public final class ProviderRepository {
                 state.nodes.add(new Node(row.getJSONObject("config"), state.provider, row.isNull("country") ? null : row.getString("country")));
             }
             if (state == one && (state.session == null || state.account == null)) state.nodes.clear();
+            if (state == v1 && state.session == null) state.nodes.clear();
         }
+        state.skippedCount = (int) integer(data.opt("skippedCount") == null ? 0 : data.opt("skippedCount"), 0, 2000);
+        state.skipReasons = safeSkipReasons(data.optJSONObject("skipReasons"));
         state.diagnostic = safeDiagnostic(data.optJSONObject("lastDiagnostic"), state.provider);
         state.phase = state.pendingSession != null ? "subscription-pending" : !state.nodes.isEmpty() ? "ready" : state.session != null ? "subscription-pending" : "logged-out";
         if (state == octo && state.session != null && state.session.optString("sid").isEmpty()) {
@@ -651,6 +730,15 @@ public final class ProviderRepository {
         if (state.retryAt > clock.now()) { ProviderException error = cooldown(state); state.error = error.getMessage(); state.code = error.code; }
     }
 
+    private static JSONObject safeSkipReasons(JSONObject raw) {
+        JSONObject result = new JSONObject(); if (raw == null) return result;
+        for (String key : raw.keySet()) {
+            Object value = raw.opt(key);
+            if (V1Subscription.SKIP_REASONS.contains(key) && value instanceof Number && ((Number) value).doubleValue() == ((Number) value).intValue() && ((Number) value).intValue() >= 0 && ((Number) value).intValue() <= 2000)
+                put(result, key, ((Number) value).intValue());
+        }
+        return result;
+    }
     private static JSONObject safeDiagnostic(JSONObject raw, String provider) {
         if (raw == null || !provider.equals(raw.optString("provider"))) return null;
         JSONObject result = object("provider", provider);
@@ -664,7 +752,7 @@ public final class ProviderRepository {
 
     private void publish() {
         List<Node> nodes = new ArrayList<>(); Map<String, String> statuses = new HashMap<>(), origins = new HashMap<>(); Set<String> usedNames = new HashSet<>();
-        for (State state : Arrays.asList(one, octo, imported)) {
+        for (State state : Arrays.asList(one, v1, octo, imported)) {
             for (Node original : state.nodes) {
                 Node visible = original;
                 if (!usedNames.add(original.name)) {
@@ -683,7 +771,11 @@ public final class ProviderRepository {
                     "phase", state.phase, "error", state.error == null ? "" : state.error, "code", state.code == null ? "" : state.code, "retryAt", state.retryAt > clock.now() ? state.retryAt : 0,
                     "nextRefreshAt", state.nextRefreshAt > clock.now() ? state.nextRefreshAt : 0,
                     "nodeCount", state.nodes.size(), "pendingSignin", state.pendingSession != null,
-                    "lastRefresh", state.lastRefresh, "lastDiagnostic", state.diagnostic);
+                    "lastRefresh", state.lastRefresh, "lastDiagnostic", state.diagnostic,
+                    "configured", state.session != null, "skippedCount", state.skippedCount, "skipReasons", state.skipReasons);
+            if (state == v1) {
+                status.remove("username"); status.remove("paid"); status.remove("subscriptionEnd"); status.remove("pendingSignin");
+            }
             statuses.put(state.provider, status.toString());
         }
         publishedNodes = Collections.unmodifiableList(nodes); publishedStatus = Collections.unmodifiableMap(statuses); publishedOrigins = Collections.unmodifiableMap(origins);
@@ -696,7 +788,7 @@ public final class ProviderRepository {
         JSONArray providers=new JSONArray();String phase="idle",reason=null;long last=0,next=0;
         List<String> priority=List.of("idle","cooldown","unchanged","retesting","error","pending","refreshing");
         AccountRecoveryPolicy policy=new AccountRecoveryPolicy();
-        for(State state:Arrays.asList(one,octo)){
+        for(State state:Arrays.asList(one,v1,octo)){
             String itemPhase=state.recoveryPhase;
             if(state.session==null&&state.pendingSession==null&&!"error".equals(itemPhase))itemPhase="idle";
             if(!policy.phases.contains(itemPhase))throw new IllegalStateException("ACCOUNT_RECOVERY_PHASE_INVALID");
@@ -788,7 +880,7 @@ public final class ProviderRepository {
             catch (ProviderException error) {
                 if (!error.code.equals("BAD_REPLY_ID")) throw error;
                 put(session, "tsv1", 0); put(session, "tsv2", 0); initOnce(); if (rebuildRegions) regionsOnce();
-                return operation.run(); // Exactly one recovery, no infinite reply or request retry.
+                return operation.run(); // Exactly v1 recovery, no infinite reply or request retry.
             }
         }
         private JSONObject section(String action, Map<String, String> extra, boolean mode4) throws ProviderException {
@@ -932,3 +1024,4 @@ public final class ProviderRepository {
     private static String hex(byte[] bytes) { StringBuilder value = new StringBuilder(); for (byte b : bytes) value.append(String.format(Locale.ROOT, "%02x", b & 255)); return value.toString(); }
     private static Map<String, String> form(String... pairs) { Map<String, String> result = new LinkedHashMap<>(); for (int i = 0; i + 1 < pairs.length; i += 2) result.put(pairs[i], pairs[i + 1]); return result; }
 }
+

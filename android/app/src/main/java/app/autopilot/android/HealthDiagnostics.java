@@ -73,12 +73,12 @@ public final class HealthDiagnostics {
     }
     public static JSONArray providers(JSONArray rows){
         JSONArray result=new JSONArray();
-        for(String provider:List.of("onevpn","octohide","import","other")){
+        for(String provider:List.of("onevpn","v1vpn","octohide","import","other")){
             int total=0,tested=0,passed=0,failed=0,stale=0,qualified=0,pending=0,serviceFailed=0;
             EnumMap<LatencyCode,Integer> codes=new EnumMap<>(LatencyCode.class);
             for(int i=0;i<rows.length();i++){
                 JSONObject row=rows.optJSONObject(i);if(row==null)continue;
-                String source=row.optString("provider");if(!Set.of("onevpn","octohide","import").contains(source))source="other";
+                String source=row.optString("provider");if(!Set.of("onevpn","v1vpn","octohide","import").contains(source))source="other";
                 if(!provider.equals(source))continue;total++;
                 if(row.optLong("latencyAt")>0){tested++;if(row.optInt("latency",-1)>0){passed++;if(!row.optBoolean("latencyFresh"))stale++;}else failed++;}
                 if(row.optBoolean("qualified"))qualified++;
@@ -87,7 +87,7 @@ public final class HealthDiagnostics {
                 }
                 try{LatencyCode code=LatencyCode.valueOf(row.optString("latencyCode","NOT_TESTED"));codes.put(code,codes.getOrDefault(code,0)+1);}catch(IllegalArgumentException ignored){}
             }
-            if(total==0&&!Set.of("onevpn","octohide").contains(provider))continue;
+            if(total==0&&!Set.of("onevpn","v1vpn","octohide").contains(provider))continue;
             try{JSONObject failures=new JSONObject();for(var entry:codes.entrySet())failures.put(entry.getKey().name(),entry.getValue());
                 result.put(new JSONObject().put("provider",provider).put("loaded",total).put("tested",tested).put("notTested",total-tested)
                     .put("latencyPassed",passed).put("latencyFailed",failed).put("latencyStale",stale).put("serviceVerified",qualified)
@@ -109,3 +109,4 @@ public final class HealthDiagnostics {
         };
     }
 }
+

@@ -27,7 +27,7 @@ public final class MainActivity extends Activity {
     private static final int DISABLED_BUTTON_BACKGROUND=0xff152536, DISABLED_BUTTON_TEXT=0xff6f8299, SECONDARY_BUTTON_BACKGROUND=0xff142d45;
     private AutopilotApp app;
     private LinearLayout content, nodeList;
-    private TextView phase, selected, detail, connectionHealth, countries, oneStatus, octoStatus, importStatus, routingStatus, nodeSummary, error, updateSummary;
+    private TextView phase, selected, detail, connectionHealth, countries, oneStatus, v1Status, octoStatus, importStatus, routingStatus, nodeSummary, error, updateSummary;
     private Switch globalMode;
     private AlertDialog updateDialog;
     private AlertDialog reportDialog;
@@ -90,8 +90,8 @@ public final class MainActivity extends Activity {
         Button settings=button("Automatic selection settings",false);settings.setOnClickListener(v->settingsDialog());routing.addView(settings,full());content.addView(routing);
 
         LinearLayout accounts=card();section(accounts,"VPN accounts");
-        oneStatus=accountRow(accounts,"OneVPN","onevpn");octoStatus=accountRow(accounts,"Octohide","octohide");
-        addText(accounts,"Sign in on this device. Sessions and imported configurations are encrypted with Android Keystore. Passwords are not saved.",12,MUTED); content.addView(accounts);
+        oneStatus=accountRow(accounts,"OneVPN","onevpn");v1Status=v1Row(accounts);octoStatus=accountRow(accounts,"Octohide","octohide");
+        addText(accounts,"Sign in to OneVPN or Octohide, or set your V1VPN subscription URL. Subscription URLs, sessions and imported configurations are encrypted with Android Keystore. Passwords are not saved.",12,MUTED); content.addView(accounts);
 
         LinearLayout imports=card();section(imports,"Imported configuration");importStatus=addText(imports,"No imported nodes",13,MUTED);
         Button load=button("Import / replace configuration",false);load.setOnClickListener(v->importConfiguration());imports.addView(load,full());
@@ -160,7 +160,7 @@ public final class MainActivity extends Activity {
         if(app.routingRestartPending())routing+="\nApp routing changes are pending. Stop and start VPN when ready to apply them.";
         routingStatus.setText(routing);routingStatus.setTextColor(app.routingRestartPending()?RED:MUTED);
         List<String> pref=app.preferred();countries.setText(pref.isEmpty()?"Fastest healthy node anywhere":String.join("  →  ",pref.stream().map(MainActivity::countryName).collect(java.util.stream.Collectors.toList())));
-        renderAccount("onevpn",oneStatus);renderAccount("octohide",octoStatus);
+        renderAccount("onevpn",oneStatus);renderAccount("v1vpn",v1Status);renderAccount("octohide",octoStatus);
         JSONObject imported=app.providers.status("import");importStatus.setText(importSummary(imported));
         renderUpdates();
         JSONArray list=app.engine==null&&!p.equals("error")?null:s.optJSONArray("nodes");if(list==null){list=new JSONArray();for(Node n:app.providers.nodes()){JSONObject o=new JSONObject();try{o.put("name",n.name).put("country",n.country).put("provider",n.provider).put("status","Not tested");}catch(JSONException ignored){}list.put(o);}}
@@ -246,9 +246,11 @@ public final class MainActivity extends Activity {
         if(provider.equals(app.providerBusy))text+="\nWorking…";target.setText(text);
     }
     static String accountSummary(JSONObject s,long now){
-        String user=s.optString("username","");StringBuilder text=new StringBuilder(user.isEmpty()?"Not signed in":user);
+        boolean v1="v1vpn".equals(s.optString("provider"));
+        String user=s.optString("username","");StringBuilder text=new StringBuilder(v1?(s.optBoolean("configured")?"Subscription configured":"No subscription configured"):user.isEmpty()?"Not signed in":user);
         text.append("\n").append(s.optString("phase","disconnected")).append(" · ").append(s.optInt("nodeCount")).append(" cached nodes");
-        if(s.optBoolean("connected")){
+        int skipped=s.optInt("skippedCount");if(v1&&skipped>0){text.append("\n").append(skipped).append(" unsupported nodes skipped");JSONObject reasons=s.optJSONObject("skipReasons");if(reasons!=null&&reasons.optInt("unsupported-fragmentation")>0)text.append(" · ").append(reasons.optInt("unsupported-fragmentation")).append(" have unsupported fragmentation settings");}
+        if(!v1&&s.optBoolean("connected")){
             text.append("\n").append(s.optBoolean("paid")?"Paid subscription":"Subscription status unavailable");
             long expiry=s.optLong("subscriptionEnd");if(expiry>0)text.append(expiry<now?" · expired ":" · ends ").append(DateFormat.getDateInstance(DateFormat.MEDIUM).format(new Date(expiry)));
         }
@@ -258,6 +260,25 @@ public final class MainActivity extends Activity {
         return text.toString();
     }
     static String importSummary(JSONObject status){int count=status.optInt("nodeCount");String result=count==0?"No imported nodes":count+" imported nodes · "+status.optString("phase");long at=status.optLong("lastRefresh");return at>0?result+"\nImported: "+DateFormat.getDateTimeInstance(DateFormat.SHORT,DateFormat.MEDIUM).format(new Date(at)):result;}
+    private TextView v1Row(LinearLayout parent){
+        addText(parent,"V1VPN",18,INK).setTypeface(null,Typeface.BOLD);TextView status=addText(parent,"No subscription configured",13,MUTED);
+        LinearLayout actions=row();Button configure=button("Set / change URL",false);configure.setOnClickListener(v->v1Dialog());actions.addView(configure,new LinearLayout.LayoutParams(0,-2,1));
+        Button refresh=button("Refresh",false);refresh.setOnClickListener(v->providerJob("v1vpn",()->app.providers.refresh("v1vpn",app.preferred())));actions.addView(refresh,new LinearLayout.LayoutParams(0,-2,1));
+        Button remove=button("Remove",false);remove.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Remove V1VPN subscription?").setMessage("Removes the encrypted subscription URL and cached V1VPN nodes from this device.").setPositiveButton("Remove",(d,w)->providerJob("v1vpn",()->app.providers.logout("v1vpn"))).setNegativeButton("Cancel",null).show());actions.addView(remove,new LinearLayout.LayoutParams(0,-2,1));parent.addView(actions);return status;
+    }
+    private void v1Dialog(){
+        LinearLayout form=column();form.setPadding(dp(22),dp(8),dp(22),0);
+        EditText url=new EditText(this);url.setHint("V1VPN HTTPS subscription URL");url.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);url.setSingleLine(true);url.setSaveEnabled(false);url.setSaveFromParentEnabled(false);url.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);form.addView(url);
+        addText(form,"Copy your subscription URL from the V1VPN dashboard. It is a secret and is stored only in encrypted device storage.",12,MUTED);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("V1VPN subscription").setView(form).setPositiveButton("Save and refresh",null).setNegativeButton("Cancel",(d,w)->url.setText("")).create();
+        dialog.setOnDismissListener(d->url.setText(""));
+        dialog.setOnShowListener(v->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button->{
+            String secret=url.getText().toString().trim();
+            try{V1Subscription.validateUrl(secret);}catch(ProviderException invalid){toast(invalid.getMessage());return;}
+            if(!app.providerBusy.isEmpty()){toast("An account request is already running");return;}
+            url.setText("");dialog.dismiss();providerJob("v1vpn",()->app.providers.configureV1Vpn(secret));
+        }));dialog.show();
+    }
     private TextView accountRow(LinearLayout parent,String title,String provider){
         addText(parent,title,18,INK).setTypeface(null,Typeface.BOLD);TextView status=addText(parent,"Not signed in",13,MUTED);
         LinearLayout actions=row();Button login=button("Sign in",false);login.setOnClickListener(v->loginDialog(provider,title));actions.addView(login,new LinearLayout.LayoutParams(0,-2,1));
@@ -494,3 +515,5 @@ public final class MainActivity extends Activity {
     private int dp(float value){return Math.round(value*getResources().getDisplayMetrics().density);}
     private void toast(String text){Toast.makeText(this,text,Toast.LENGTH_LONG).show();}
 }
+
+

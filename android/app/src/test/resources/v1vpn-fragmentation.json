@@ -1,0 +1,70 @@
+{
+  "valid": [
+    {
+      "name": "measured-provider-shape",
+      "fm": {"tcp":[{"settings":{"delays":[],"length":"100-200","lengths":["100-200"],"maxSplit":"","packets":"1-3"},"type":"fragment"}]},
+      "expected": {"packets":[1,3],"lengths":[[100,200]],"delays":[[0,0]],"max-split":[0,0]}
+    },
+    {
+      "name": "singular-fallback-and-zero-defaults",
+      "fm": {"tcp":[{"type":"fragment","settings":{"packets":"2","length":128}}]},
+      "expected": {"packets":[2,2],"lengths":[[128,128]],"delays":[[0,0]],"max-split":[0,0]}
+    },
+    {
+      "name": "nonempty-plurals-win-over-valid-singulars",
+      "fm": {"tcp":[{"type":"fragment","settings":{"packets":"1-4","length":99,"lengths":["100-200",300],"delay":9,"delays":["1-3",4],"maxSplit":"2-4"}}]},
+      "expected": {"packets":[1,4],"lengths":[[100,200],[300,300]],"delays":[[1,3],[4,4]],"max-split":[2,4]}
+    },
+    {
+      "name": "scalar-plurals-and-reversed-ranges",
+      "fm": {"tcp":[{"type":"FRAGMENT","settings":{"packets":"1-3","lengths":"200-100","delays":"4-2","maxSplit":"8-3"}}]},
+      "expected": {"packets":[1,3],"lengths":[[100,200]],"delays":[[2,4]],"max-split":[3,8]}
+    },
+    {
+      "name": "empty-plurals-fall-back-to-singulars",
+      "fm": {"tcp":[{"type":"fragment","settings":{"packets":"1","lengths":[],"length":"64-32","delays":[],"delay":3,"maxSplit":1}}]},
+      "expected": {"packets":[1,1],"lengths":[[32,64]],"delays":[[3,3]],"max-split":[1,1]}
+    },
+    {
+      "name": "null-plurals-fall-back-to-singulars",
+      "fm": {"tcp":[{"type":"fragment","settings":{"packets":"1-2","lengths":null,"length":100,"delays":null,"delay":"","maxSplit":null}}]},
+      "expected": {"packets":[1,2],"lengths":[[100,100]],"delays":[[0,0]],"max-split":[0,0]}
+    },
+    {
+      "name": "native-upper-bounds",
+      "fm": {"tcp":[{"type":"fragment","settings":{"packets":"1-64","lengths":[65535],"delays":[1000],"maxSplit":4096}}]},
+      "expected": {"packets":[1,64],"lengths":[[65535,65535]],"delays":[[1000,1000]],"max-split":[4096,4096]}
+    }
+  ],
+  "invalid": [
+    {"name":"invalid-json","fm":"{"},
+    {"name":"non-object-root","fm":[]},
+    {"name":"unknown-root-option","fm":{"tcp":[{"type":"fragment","settings":{"packets":"1-3","length":100}}],"udp":[]}},
+    {"name":"missing-tcp","fm":{}},
+    {"name":"empty-mask-list","fm":{"tcp":[]}},
+    {"name":"wrong-mask-list-type","fm":{"tcp":{}}},
+    {"name":"multiple-masks","fm":{"tcp":[{"type":"fragment"},{"type":"fragment"}]}},
+    {"name":"unknown-mask","fm":{"tcp":[{"type":"noise","settings":{"packets":"1-3","length":100}}]}},
+    {"name":"unknown-mask-option","fm":{"tcp":[{"type":"fragment","other":true,"settings":{"packets":"1-3","length":100}}]}},
+    {"name":"unknown-settings-option","fm":{"tcp":[{"type":"fragment","settings":{"packets":"1-3","length":100,"other":true}}]}},
+    {"name":"invalid-settings-type","fm":{"tcp":[{"type":"fragment","settings":[]}]}},
+    {"name":"all-writes-default-unsupported","fm":{"tcp":[{"type":"fragment","settings":{"length":100}}]}},
+    {"name":"empty-packets-unsupported","fm":{"tcp":[{"type":"fragment","settings":{"packets":"","length":100}}]}},
+    {"name":"tlshello-is-different-mode","fm":{"tcp":[{"type":"fragment","settings":{"packets":"tlshello","length":100}}]}},
+    {"name":"numeric-packets-invalid","fm":{"tcp":[{"type":"fragment","settings":{"packets":3,"length":100}}]}},
+    {"name":"zero-packets-invalid","fm":{"tcp":[{"type":"fragment","settings":{"packets":"0-3","length":100}}]}},
+    {"name":"reversed-packets-invalid","fm":{"tcp":[{"type":"fragment","settings":{"packets":"3-1","length":100}}]}},
+    {"name":"packet-limit","fm":{"tcp":[{"type":"fragment","settings":{"packets":"1-65","length":100}}]}},
+    {"name":"missing-length-invalid","fm":{"tcp":[{"type":"fragment","settings":{"packets":"1-3"}}]}},
+    {"name":"zero-length-invalid","fm":{"tcp":[{"type":"fragment","settings":{"packets":"1-3","lengths":[0,100]}}]}},
+    {"name":"negative-length-invalid","fm":{"tcp":[{"type":"fragment","settings":{"packets":"1-3","length":-1}}]}},
+    {"name":"length-limit","fm":{"tcp":[{"type":"fragment","settings":{"packets":"1-3","length":65536}}]}},
+    {"name":"fractional-range-invalid","fm":{"tcp":[{"type":"fragment","settings":{"packets":"1-3","length":100.5}}]}},
+    {"name":"tuple-input-invalid","fm":{"tcp":[{"type":"fragment","settings":{"packets":"1-3","length":[100,200]}}]}},
+    {"name":"shadowed-malformed-singular-invalid","fm":{"tcp":[{"type":"fragment","settings":{"packets":"1-3","length":{},"lengths":[100]}}]}},
+    {"name":"delay-limit","fm":{"tcp":[{"type":"fragment","settings":{"packets":"1-3","length":100,"delay":1001}}]}},
+    {"name":"negative-delay-invalid","fm":{"tcp":[{"type":"fragment","settings":{"packets":"1-3","length":100,"delays":[-1]}}]}},
+    {"name":"max-split-limit","fm":{"tcp":[{"type":"fragment","settings":{"packets":"1-3","length":100,"maxSplit":4097}}]}},
+    {"name":"huge-numeric-string-invalid","fm":{"tcp":[{"type":"fragment","settings":{"packets":"1-3","length":"99999999999999999999999999999999999"}}]}}
+  ]
+}

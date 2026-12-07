@@ -11,8 +11,8 @@ final class AccountRecoveryStatus {
             AccountRecoveryPolicy policy=new AccountRecoveryPolicy();
             exact(raw,Set.of("phase","reason","lastAttemptAt","nextAttemptAt","providers"));
             phase(raw,policy);Object reason=raw.get("reason");if(reason!=JSONObject.NULL&&(!(reason instanceof String)||!policy.reasons.contains(reason)))throw new IllegalArgumentException();
-            time(raw,"lastAttemptAt");time(raw,"nextAttemptAt");JSONArray providers=raw.getJSONArray("providers");if(providers.length()>2)throw new IllegalArgumentException();Set<String> seen=new HashSet<>();
-            for(int i=0;i<providers.length();i++){JSONObject item=providers.getJSONObject(i);exact(item,Set.of("id","phase","lastAttemptAt","nextAttemptAt"));Object id=item.get("id");if(!Set.of("onevpn","octohide").contains(id)||!seen.add((String)id))throw new IllegalArgumentException();phase(item,policy);time(item,"lastAttemptAt");time(item,"nextAttemptAt");}
+            time(raw,"lastAttemptAt");time(raw,"nextAttemptAt");JSONArray providers=raw.getJSONArray("providers");if(providers.length()>3)throw new IllegalArgumentException();Set<String> seen=new HashSet<>();
+            for(int i=0;i<providers.length();i++){JSONObject item=providers.getJSONObject(i);exact(item,Set.of("id","phase","lastAttemptAt","nextAttemptAt"));Object id=item.get("id");if(!Set.of("onevpn","v1vpn","octohide").contains(id)||!seen.add((String)id))throw new IllegalArgumentException();phase(item,policy);time(item,"lastAttemptAt");time(item,"nextAttemptAt");}
             return new JSONObject(raw.toString());
         }catch(JSONException|IllegalArgumentException invalid){throw new IllegalArgumentException("ACCOUNT_RECOVERY_STATUS_INVALID",invalid);}
     }
@@ -50,3 +50,4 @@ final class AccountRecoveryStatus {
         }catch(JSONException invalid){return safe(new JSONObject());}
     }
 }
+

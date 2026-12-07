@@ -28,6 +28,8 @@ test -f "$project/app/src/androidTest/java/app/autopilot/android/ReachabilityRun
 test -f "$project/app/src/androidTest/java/app/autopilot/android/ProductParityUiTest.java"
 test -f "$project/app/src/androidTest/java/app/autopilot/android/StreamPromotionRuntimeTest.java"
 test -f "$project/app/src/androidTest/java/app/autopilot/android/NetworkTelemetryRuntimeTest.java"
+test -f "$project/app/src/androidTest/java/app/autopilot/android/V1SubscriptionNativeRuntimeTest.java"
+test -f "$project/app/src/androidTest/java/app/autopilot/android/V1SubscriptionUiTest.java"
 adb wait-for-device
 adb logcat -c
 
@@ -45,7 +47,7 @@ set +e
 gradle -p "$project" --no-daemon --console=plain \
   :app:connectedDebugAndroidTest \
   -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true \
-  -Pandroid.testInstrumentationRunnerArguments.class=app.autopilot.android.NativeCoreConfigTest,app.autopilot.android.UpdateDownloadRuntimeTest,app.autopilot.android.VpnStatusUiTest,app.autopilot.android.UpdateStatusUiTest,app.autopilot.android.UpdateCacheRuntimeTest,app.autopilot.android.ReachabilityRuntimeTest,app.autopilot.android.ProductParityUiTest,app.autopilot.android.NetworkTelemetryRuntimeTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=app.autopilot.android.NativeCoreConfigTest,app.autopilot.android.UpdateDownloadRuntimeTest,app.autopilot.android.VpnStatusUiTest,app.autopilot.android.UpdateStatusUiTest,app.autopilot.android.UpdateCacheRuntimeTest,app.autopilot.android.ReachabilityRuntimeTest,app.autopilot.android.ProductParityUiTest,app.autopilot.android.NetworkTelemetryRuntimeTest,app.autopilot.android.V1SubscriptionNativeRuntimeTest,app.autopilot.android.V1SubscriptionUiTest \
   2>&1 | tee "$results/native-core-gradle.log"
 gradle_status=${PIPESTATUS[0]}
 set -e
@@ -60,6 +62,8 @@ import xml.etree.ElementTree as ET
 
 root = Path(sys.argv[1]) / "app/build/outputs/androidTest-results/connected"
 selected = {
+    "app.autopilot.android.V1SubscriptionNativeRuntimeTest": {"productionV1ProfilePreservesNativeFragmentation"},
+    "app.autopilot.android.V1SubscriptionUiTest": {"subscriptionInputIsMaskedUnsavedAndClearedOnCancel", "subscriptionUrlAndNodesAreEncryptedWithDigitIdentifier"},
     "app.autopilot.android.NativeCoreConfigTest": {"emptyProductionBaselineIsAcceptedByActualAndroidCore"},
     "app.autopilot.android.UpdateDownloadRuntimeTest": {
         "concurrentRangesPublishOnlyCompleteVerifiedBytes",

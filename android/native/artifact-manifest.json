@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "version": "v1.19.32-autopilot-fragment.1",
+  "upstreamCommit": "88dcbf7f1614a67c3b36b848ee3592dfa92ada36",
+  "wrapperCommit": "5acd6a9ebf7946e18c8f0feaf8302fedf4ebb17d",
+  "capabilities": [
+    "tcp-write-fragment-v1"
+  ],
+  "windows": {
+    "file": "mihomo-autopilot-fragment.1-windows-amd64.exe",
+    "sha256": "b5c5fe6acefc43e5fdd057ad7a3640e746c638ea0f659ca014b4c9996067ebbf",
+    "sizeBytes": 60469248
+  },
+  "android": {
+    "file": "libmihomo-android-v0.3.11-autopilot-fragment.1.aar",
+    "sha256": "0d103421797fcb9fd7135f76e22ba40b48dd73de8136bbb37acb35d2a1946c46",
+    "sizeBytes": 46626704
+  },
+  "source": {
+    "file": "autopilot-fragment.1-corresponding-source.tar.gz",
+    "sha256": "a5df9396023fe0c994e7a0ed6d4dcfbafc54ee0b2452df609ee3f9e14d253677",
+    "sizeBytes": 1418092
+  }
+}

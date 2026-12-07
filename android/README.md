@@ -2,6 +2,14 @@
 
 Native Android client for Autopilot. Requires Android 8.0 or later; includes ARM64, ARMv7 and x86_64. Windows and Android share the same runtime product contract and release number from 0.4.0.
 
+The 0.5.8 development change adds V1VPN subscription import alongside OneVPN.
+Paste the private HTTPS subscription URL from the V1VPN dashboard; Octohide
+continues to use its own account. URLs and cached nodes are encrypted with
+Android Keystore. The new native fragmentation implementation and its build
+evidence are described under [native](native/README.md); development source is
+not a published, verified release. Existing desktop dashboard, graph, route
+inspector and protection controls still need Android counterparts.
+
 Version 0.4.0 unifies health freshness/scoring, failure confirmation, replacement checks, cooldowns and explicit re-test behavior with Windows. It adds Pause Auto, editable required services and selection settings, global mode, direct/proxy website lists, app bypass/include-only, provider subscription/refresh details, imported-source removal, an Events viewer, shared diagnostics and portable preferences. Preferences transfer behavior only, without accounts or OS application lists. Both versions bundle the same pinned regional database.
 
 App routing uses Android's VpnService: excluded applications never enter the VPN, so website rules cannot recapture them. App-list changes are saved for the next VPN start and show a pending-restart notice. Website/global-mode changes apply to the running core. Android still owns VPN permission and APK installation confirmation; Windows uses its system proxy and installer.
@@ -27,8 +35,8 @@ The actual Android native library now accepts the production empty baseline and 
 ## Features
 
 - Device-wide VPN through Android `VpnService`, with a persistent disconnect notification.
-- Mihomo v1.19.32 embedded through libmihomo-android v0.3.11, with VLESS, Hysteria2, WireGuard and other supported outbounds.
-- OneVPN and paid Octohide email/password sign-in, encrypted sessions, direct node refresh and local configuration import.
+- Custom Mihomo `v1.19.32-autopilot-fragment.1` through the pinned libmihomo-android v0.3.11 bridge, with VLESS TCP Write fragmentation, Hysteria2, WireGuard and other supported outbounds.
+- V1VPN subscription import, OneVPN and paid Octohide sign-in, encrypted access, direct node refresh and local configuration import.
 - Ordered, freely editable country preferences; automatic health, service, latency and stability selection; switch once or explicitly pin.
 - Per-app bypass, applied on the next VPN start.
 - Local diagnostics that exclude account passwords, sessions, configuration keys and response bodies.
@@ -43,14 +51,14 @@ Use JDK 17, Gradle 8.13 and the Android SDK with platform 35 and build-tools 35.
 powershell -ExecutionPolicy Bypass -File android/tools/build.ps1
 ```
 
-This verifies the pinned native AAR checksum, runs unit tests and Android lint, builds a locally signed release, and copies it to `dist/android/Autopilot-Android-<version>.apk`. The version comes from `app/build.gradle`. The AAR is downloaded from the pinned upstream release when absent. `-Configuration Debug` builds a separate preview package. Android/Gradle caches can stay on D:.
+This verifies the custom native AAR's identity, capability, size and SHA-256 against `native/artifact-manifest.json`, runs unit tests and Android lint, builds a locally signed release, and copies it to `dist/android/Autopilot-Android-<version>.apk`. The version comes from `app/build.gradle`. When absent, the exact custom AAR is downloaded from this app version's Autopilot GitHub release; it must match the canonical manifest. There is no upstream AAR fallback. Before publication, the hosted runtime workflow consumes the same verified artifact from its successful native build run. `-Configuration Debug` builds a separate preview package. Android/Gradle caches can stay on D:.
 
 The release signing key is created once in `.data/android-signing/`. Its password is encrypted for the current Windows account using DPAPI. Keep that directory backed up securely to sign future updates. Neither the key nor its password belongs in a source archive.
 
 ## Install and use
 
 1. On the phone, open the [latest release](https://github.com/gohrayson/autopilot-android/releases/latest), download its `Autopilot-Android-<version>.apk` asset and open it. Allow the browser or file manager to install this app if Android asks. No PC transfer is required.
-2. Open Autopilot and sign in to OneVPN, Octohide, or both. Alternatively use **More → Import configuration** for a local Clash JSON/YAML or WireGuard export.
+2. Open Autopilot and add the V1VPN subscription URL or sign in to OneVPN/Octohide. Alternatively use **More → Import configuration** for a local Clash JSON/YAML or WireGuard export.
 3. Choose **Edit priority order** to add and reorder preferred countries. An empty list chooses the fastest healthy node anywhere.
 4. Tap **Start VPN** and accept Android's VPN permission. Allow notifications so the disconnect control remains visible.
 5. A node tap switches once while leaving automation enabled. Hold a node to pin it; **Resume Auto** releases it.
@@ -75,7 +83,7 @@ These update rules describe the implemented source behavior. Installation throug
 
 ## Integration boundaries
 
-This is a first Android release. Account sign-in must be performed on each device; Windows encrypted sessions are not transferable. Android cannot read the private login saved by the separate OneVPN app. The provider API remains authoritative for credentials, subscription and request limits. The known verified OneVPN login contract uses `appId=windows_app`; this constant is preserved rather than guessing an unverified Android app ID. Octohide uses its paid WireGuard export path, retains a small stable pool and respects persisted provider cooldowns. No Android integrity or account verification is bypassed.
+Configure provider access on each device; Windows encrypted credentials are not transferable. The provider remains authoritative for credentials, subscription and request limits. All three integrations remain independent. Octohide uses its paid WireGuard export path, retains a small stable pool and respects persisted provider cooldowns. No Android integrity or account verification is bypassed.
 
 Automatic selection requires fresh connection measurements and availability signals for the required services selected in Settings (Claude, ChatGPT and Gemini by default). A Cloudflare challenge is usable with a score penalty. Unknown or blocked signals cannot qualify a new node. While connected, a higher preferred healthy country takes priority; healthy upgrades within a tier require dwell and measurable improvement. Node identities include the complete outbound configuration, so rotated keys invalidate previous health.
 
@@ -85,9 +93,11 @@ During a provider profile change, Java retains the VPN interface while the nativ
 
 ## Native dependency and source
 
-The AAR is pinned to [libmihomo-android v0.3.11](https://github.com/oviron/libmihomo-android/releases/tag/v0.3.11), commit `5acd6a9ebf7946e18c8f0feaf8302fedf4ebb17d`.
+The active custom artifact is `libmihomo-android-v0.3.11-autopilot-fragment.1.aar`, SHA-256 `0d103421797fcb9fd7135f76e22ba40b48dd73de8136bbb37acb35d2a1946c46`, size `46626704` bytes. [The canonical artifact manifest](native/artifact-manifest.json) pins this AAR, the corresponding Windows core and the complete corresponding-source archive to custom version `v1.19.32-autopilot-fragment.1`, upstream Mihomo commit `88dcbf7f1614a67c3b36b848ee3592dfa92ada36` and wrapper commit `5acd6a9ebf7946e18c8f0feaf8302fedf4ebb17d`.
 
-SHA256: `01bc41748840c8200bbaf08c044ba8704e35303a3179b75a3cce8517c8944251`.
+The AAR replaces only the three ABI slices of Go `libclash.so` with the compiled patched core. Its unchanged Kotlin classes, JNI bridges and other members come byte for byte from the exact [libmihomo-android v0.3.11 base](https://github.com/oviron/libmihomo-android/releases/tag/v0.3.11): SHA-256 `01bc41748840c8200bbaf08c044ba8704e35303a3179b75a3cce8517c8944251`, size `46903079` bytes. The base is authenticated before composition; this method does not claim the Kotlin/JNI bridge was rebuilt. The custom option splits selected TCP Write calls before TLS, preserving stream bytes and certificate verification. It does not rewrite TLS records or guarantee network packet boundaries.
+
+[Native build and composition instructions](native/README.md), [provenance](native/PROVENANCE.md) and the pinned `native/autopilot-fragment.1-corresponding-source.tar.gz` accompany the source. The archive contains the complete pinned Android wrapper and patched Mihomo source. Actual Android JNI, UI and separate-UID TUN checks remain required for release verification.
 
 Its exact API is verified from source: initialization uses `home-dir`, profile path is `<home>/config.yaml`, action payload objects are JSON strings, and the wrapper does not start a REST controller. The native libraries require extraction, which is enabled explicitly. The ARM64 and x86_64 libraries have 16 KB ELF alignment; the legacy ARMv7 slice uses 4 KB alignment for 32-bit devices. The release verifier checks load segments, RELRO, ZIP alignment and the APK signature, following [Android's native compatibility guidance](https://developer.android.com/guide/practices/page-sizes).
 

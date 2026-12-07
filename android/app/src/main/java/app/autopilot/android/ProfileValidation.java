@@ -15,7 +15,7 @@ public final class ProfileValidation {
         public final int sourceIndex;
         private Skipped(Node node,int sourceIndex,CoreDiagnostics.Diagnostic diagnostic){
             this.diagnostic=diagnostic;this.sourceIndex=sourceIndex;
-            this.provider=node.provider!=null&&Set.of("onevpn","octohide","import").contains(node.provider)?node.provider:"unknown";
+            this.provider=node.provider!=null&&Set.of("onevpn","v1vpn","octohide","import").contains(node.provider)?node.provider:"unknown";
         }
         public JSONObject json(){JSONObject json=diagnostic.json();try{json.put("provider",provider).put("sourceIndex",sourceIndex);}catch(JSONException ignored){}return json;}
     }
@@ -54,3 +54,4 @@ public final class ProfileValidation {
     }
     private static Node find(List<Node> nodes,String id){if(id==null||id.isEmpty())return null;for(Node node:nodes)if(node.id.equals(id))return node;return null;}
 }
+

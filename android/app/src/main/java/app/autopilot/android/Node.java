@@ -44,7 +44,7 @@ public final class Node {
         for (int i=0;i+1<chars.length;i++) if (chars[i]>=0x1f1e6 && chars[i]<=0x1f1ff && chars[i+1]>=0x1f1e6 && chars[i+1]<=0x1f1ff)
             return "" + (char)('A'+chars[i]-0x1f1e6) + (char)('A'+chars[i+1]-0x1f1e6);
         String lower = label.toLowerCase(Locale.ROOT);
-        String[][] places = {{"澳大利亚","AU"},{"马来西亚","MY"},{"俄罗斯","RU"},{"土耳其","TR"},{"加拿大","CA"},{"新加坡","SG"},{"菲律宾","PH"},{"西班牙","ES"},{"香港","HK"},{"澳门","MO"},{"台湾","TW"},{"日本","JP"},{"韩国","KR"},{"印尼","ID"},{"印度","IN"},{"泰国","TH"},{"越南","VN"},{"英国","GB"},{"法国","FR"},{"德国","DE"},{"荷兰","NL"},{"瑞典","SE"},{"巴西","BR"},{"美国","US"},{"美西","US"},{"美东","US"},{"hong kong","HK"},{"singapore","SG"},{"taiwan","TW"},{"japan","JP"},{"korea","KR"},{"united states","US"},{"malaysia","MY"},{"australia","AU"},{"germany","DE"},{"united kingdom","GB"}};
+        String[][] places = {{"澳大利亚","AU"},{"马来西亚","MY"},{"俄罗斯","RU"},{"土耳其","TR"},{"加拿大","CA"},{"新加坡","SG"},{"菲律宾","PH"},{"西班牙","ES"},{"香港","HK"},{"澳门","MO"},{"台湾","TW"},{"日本","JP"},{"韩国","KR"},{"印尼","ID"},{"印度","IN"},{"泰国","TH"},{"越南","VN"},{"英国","GB"},{"法国","FR"},{"德国","DE"},{"荷兰","NL"},{"瑞典","SE"},{"巴西","BR"},{"美国","US"},{"美西","US"},{"美东","US"},{"spain","ES"},{"switzerland","CH"},{"unitedstates","US"},{"hong kong","HK"},{"singapore","SG"},{"taiwan","TW"},{"japan","JP"},{"korea","KR"},{"united states","US"},{"malaysia","MY"},{"australia","AU"},{"germany","DE"},{"united kingdom","GB"}};
         for (String[] p : places) if (lower.contains(p[0])) return p[1]; return "";
     }
 }

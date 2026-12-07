@@ -30,10 +30,12 @@ public class SecureStore {
     protected SecureStore() { directory = null; }
 
     private AtomicFile file(String name) throws Exception {
-        if (directory == null || name == null || !name.matches("[a-z]{1,24}")) throw new Exception();
+        if (directory == null || !validIdentifier(name)) throw new Exception();
         if (!directory.isDirectory() && !directory.mkdirs()) throw new Exception();
         return new AtomicFile(new File(directory, name + ".enc"));
     }
+
+    static boolean validIdentifier(String name) { return name != null && name.matches("[a-z][a-z0-9]{0,23}"); }
 
     private SecretKey key() throws Exception {
         KeyStore keys = KeyStore.getInstance("AndroidKeyStore");

@@ -8,7 +8,7 @@ import java.util.concurrent.atomic.*;
 import static org.junit.Assert.*;
 
 public class ProfileValidationTest {
-    private Node node(String name)throws Exception{return new Node(new JSONObject().put("name",name).put("type","ss").put("server","192.0.2.9").put("port",443).put("cipher","aes-128-gcm").put("password","never-log-password"),"onevpn","MY");}
+    private Node node(String name)throws Exception{return new Node(new JSONObject().put("name",name).put("type","ss").put("server","192.0.2.9").put("port",443).put("cipher","aes-128-gcm").put("password","never-log-password"),"v1vpn","MY");}
     @Test public void validProfileAndExistingSelectionArePreserved()throws Exception{
         Node a=node("a"),b=node("b");AtomicInteger calls=new AtomicInteger();
         var r=ProfileValidation.validate(List.of(a,b),b.id,(nodes,selected)->{calls.incrementAndGet();assertEquals("b",selected);return "";},(d,s)->fail("Valid profile must not produce a rejection"));
@@ -23,7 +23,7 @@ public class ProfileValidationTest {
         assertTrue(r.accepted);assertEquals(List.of(b,d),r.nodes);assertNull(r.selected);
         assertEquals(List.of(0,1),reported);assertEquals(List.of("secret-c","secret-c","REJECT"),selections);
         assertEquals(0,r.skipped.get(0).sourceIndex);assertEquals(2,r.skipped.get(1).sourceIndex);
-        for(var skipped:r.skipped){String safe=skipped.json().toString();assertFalse(safe.contains("secret-"));assertFalse(safe.contains("password"));assertFalse(safe.contains("192.0.2.9"));assertEquals("onevpn",skipped.provider);assertEquals("ss",skipped.diagnostic.proxyType);}
+        for(var skipped:r.skipped){String safe=skipped.json().toString();assertFalse(safe.contains("secret-"));assertFalse(safe.contains("password"));assertFalse(safe.contains("192.0.2.9"));assertEquals("v1vpn",skipped.provider);assertEquals("ss",skipped.diagnostic.proxyType);}
     }
     @Test public void globalFailureNeverRemovesNodes()throws Exception{
         Node a=node("a");AtomicInteger calls=new AtomicInteger();
@@ -70,3 +70,4 @@ public class ProfileValidationTest {
         assertFalse(accepted);assertTrue(attached.get());assertEquals(CoreDiagnostics.Kind.DNS_INVALID,retained.get().kind);
     }
 }
+

@@ -1,5 +1,14 @@
 plugins { id 'com.android.application' }
 
+// The custom core's filename comes from the reviewed hosted artifact pin.
+def nativeManifestFile = rootProject.file('native/artifact-manifest.json')
+if (!nativeManifestFile.isFile()) throw new GradleException('Pinned native/artifact-manifest.json is missing; install the verified hosted native artifacts before building')
+def nativeManifest = new groovy.json.JsonSlurper().parse(nativeManifestFile)
+def nativeAarName = nativeManifest?.android?.file
+if (!(nativeAarName instanceof String) || !(nativeAarName ==~ /[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.aar/) || nativeAarName.contains('..')) {
+    throw new GradleException('Pinned native Android AAR filename is invalid')
+}
+
 android {
     namespace 'app.autopilot.android'
     compileSdk 35
@@ -8,8 +17,8 @@ android {
         applicationId 'app.autopilot.android'
         minSdk 26
         targetSdk 35
-        versionCode 26
-        versionName '0.5.7'
+        versionCode 27
+        versionName '0.5.8'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         ndk { abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64' }
     }
@@ -43,7 +52,7 @@ android {
 
 dependencies {
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
-    implementation files('libs/libmihomo-android-v0.3.11.aar')
+    implementation files("libs/${nativeAarName}")
     implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.2.20'
     implementation 'org.yaml:snakeyaml:2.4'
     testImplementation 'junit:junit:4.13.2'
@@ -72,4 +81,9 @@ tasks.register('verifyProductContract') {
         logger.lifecycle("ANDROID_PRODUCT_CONTRACT_PASS version=${product.productVersion} geoip=${digest}")
     }
 }
-tasks.named('preBuild').configure { dependsOn 'verifyProductContract' }
+tasks.register('verifyNativeArtifacts', Exec) {
+    inputs.files(nativeManifestFile, rootProject.file('native/mihomo-patch.json'), file("libs/${nativeAarName}"), rootProject.file('tools/verify-native-artifacts.cjs'))
+    commandLine 'node', rootProject.file('tools/verify-native-artifacts.cjs').absolutePath,
+        '--project', rootProject.projectDir.absolutePath, '--platform', 'android'
+}
+tasks.named('preBuild').configure { dependsOn 'verifyProductContract', 'verifyNativeArtifacts' }

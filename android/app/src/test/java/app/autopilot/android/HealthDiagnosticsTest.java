@@ -57,13 +57,17 @@ public class HealthDiagnosticsTest {
             .put("name",SECRET).put("config",SECRET);
     }
     @Test public void providerSummarySeparatesUntestedFailedStaleAndServiceChecks()throws Exception{
-        JSONArray rows=new JSONArray().put(row("onevpn",-1,0,"NOT_TESTED")).put(row("onevpn",-1,12,"LATENCY_FAILED"))
-            .put(row("onevpn",42,13,"LATENCY_OK").put("latencyFresh",true))
-            .put(row("onevpn",54,14,"LATENCY_OK").put("latencyFresh",true).put("servicesAt",14).put("qualified",true))
+        JSONArray rows=new JSONArray().put(row("v1vpn",-1,0,"NOT_TESTED")).put(row("v1vpn",-1,12,"LATENCY_FAILED"))
+            .put(row("v1vpn",42,13,"LATENCY_OK").put("latencyFresh",true))
+            .put(row("v1vpn",54,14,"LATENCY_OK").put("latencyFresh",true).put("servicesAt",14).put("qualified",true))
             .put(row("octohide",88,15,"LATENCY_OK").put("latencyFresh",false).put("servicesAt",15))
+            .put(row("onevpn",33,17,"LATENCY_OK").put("latencyFresh",true))
             .put(row(SECRET,-1,16,SECRET));
-        JSONArray summary=HealthDiagnostics.providers(rows);JSONObject one=summary.getJSONObject(0),octo=summary.getJSONObject(1),other=summary.getJSONObject(2);
-        assertEquals("onevpn",one.getString("provider"));assertEquals(4,one.getInt("loaded"));assertEquals(3,one.getInt("tested"));assertEquals(1,one.getInt("notTested"));
+        JSONArray summary=HealthDiagnostics.providers(rows);java.util.Map<String,JSONObject> providers=new java.util.HashMap<>();
+        for(int i=0;i<summary.length();i++){JSONObject item=summary.getJSONObject(i);providers.put(item.getString("provider"),item);}
+        JSONObject one=providers.get("v1vpn"),octo=providers.get("octohide"),other=providers.get("other");
+        assertEquals(1,providers.get("onevpn").getInt("loaded"));assertEquals(1,providers.get("onevpn").getInt("latencyPassed"));
+        assertEquals("v1vpn",one.getString("provider"));assertEquals(4,one.getInt("loaded"));assertEquals(3,one.getInt("tested"));assertEquals(1,one.getInt("notTested"));
         assertEquals(2,one.getInt("latencyPassed"));assertEquals(1,one.getInt("latencyFailed"));assertEquals(1,one.getInt("serviceVerified"));assertEquals(1,one.getInt("serviceChecksPending"));
         assertEquals(1,octo.getInt("latencyStale"));assertEquals(1,octo.getInt("serviceNotQualified"));
         assertEquals("other",other.getString("provider"));assertFalse(summary.toString().contains("secret"));assertFalse(summary.toString().contains("name"));assertFalse(summary.toString().contains("config"));
@@ -78,3 +82,4 @@ public class HealthDiagnosticsTest {
         assertEquals(HealthDiagnostics.LatencyCode.LATENCY_OK,HealthDiagnostics.threshold(measured,5000).code);assertFalse(HealthDiagnostics.latencyMessage(limited.code.name()).isEmpty());
     }
 }
+

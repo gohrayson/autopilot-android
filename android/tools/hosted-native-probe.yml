@@ -2,17 +2,15 @@ name: Android native, download, status UI and TUN runtime probes
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/hosted-native-probe.yml'
-      - 'app/**'
-      - 'android/**'
-      - 'tools/ci-native-check.sh'
-      - '*.gradle'
-      - 'gradle.properties'
+    inputs:
+      native_run_id:
+        description: 'Completed native build run in this repository; blank uses this app version release'
+        required: false
+        default: ''
+        type: string
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -40,6 +38,94 @@ jobs:
           bash -n "$project/gradlew"
           echo "AUTOPILOT_ANDROID_DIR=$project" >> "$GITHUB_ENV"
           printf 'runner=%s\nproject=%s\n' "$RUNNER_OS" "$project" > ci-native-results/runner.txt
+      - name: Read and validate canonical native pins
+        id: native-pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          node "$AUTOPILOT_ANDROID_DIR/tools/verify-native-artifacts.cjs" \
+            --project "$AUTOPILOT_ANDROID_DIR" --metadata-only > ci-native-results/native-metadata.json
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { manifest } = JSON.parse(fs.readFileSync('ci-native-results/native-metadata.json', 'utf8'));
+          const product = JSON.parse(fs.readFileSync(path.join(process.env.AUTOPILOT_ANDROID_DIR, 'app/src/main/assets/product-contract.json'), 'utf8'));
+          if (typeof product.productVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(product.productVersion)) {
+            throw new Error('Invalid app version for the pinned native release URL');
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `file=${manifest.android.file}\napp-version=${product.productVersion}\n`);
+          NODE
+      - name: Validate completed native artifact run
+        if: inputs.native_run_id != ''
+        uses: actions/github-script@v8
+        env:
+          NATIVE_RUN_ID: ${{ inputs.native_run_id }}
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const runId = process.env.NATIVE_RUN_ID;
+            if (!/^[1-9]\d*$/.test(runId) || !Number.isSafeInteger(Number(runId))) {
+              throw new Error('native_run_id must be a positive numeric GitHub Actions run ID');
+            }
+            const { data: run } = await github.rest.actions.getWorkflowRun({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: Number(runId),
+            });
+            if (run.status !== 'completed' || run.conclusion !== 'success') {
+              throw new Error('native_run_id must identify a completed successful run in this repository');
+            }
+            require('node:fs').writeFileSync('ci-native-results/native-run.json', JSON.stringify({
+              repository: `${context.repo.owner}/${context.repo.repo}`,
+              runId: run.id,
+              runAttempt: run.run_attempt,
+              status: run.status,
+              conclusion: run.conclusion,
+              headSha: run.head_sha,
+              htmlUrl: run.html_url,
+            }, null, 2) + '\n');
+      - name: Download same repository native build artifacts
+        if: inputs.native_run_id != ''
+        uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.native_run_id }}
+          pattern: autopilot-fragment-core-${{ inputs.native_run_id }}-*
+          path: ci-native-results/native-input
+          merge-multiple: false
+      - name: Download this app release pinned native core
+        if: inputs.native_run_id == ''
+        shell: bash
+        env:
+          NATIVE_AAR_FILE: ${{ steps.native-pin.outputs.file }}
+          APP_VERSION: ${{ steps.native-pin.outputs.app-version }}
+        run: |
+          set -euo pipefail
+          mkdir -p ci-native-results/native-input
+          curl --fail --location --retry 3 --connect-timeout 30 --max-time 600 \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "https://github.com/gohrayson/autopilot-android/releases/download/android-v${APP_VERSION}/${NATIVE_AAR_FILE}" \
+            --output "ci-native-results/native-input/$NATIVE_AAR_FILE"
+      - name: Verify and install the exact canonical native AAR
+        shell: bash
+        env:
+          NATIVE_AAR_FILE: ${{ steps.native-pin.outputs.file }}
+        run: |
+          set -euo pipefail
+          mapfile -d '' -t candidates < <(find ci-native-results/native-input -type f -name "$NATIVE_AAR_FILE" -print0)
+          if [[ "${#candidates[@]}" -ne 1 ]]; then
+            echo 'Require exactly one artifact matching canonical native manifest android.file' >&2
+            exit 1
+          fi
+          node "$AUTOPILOT_ANDROID_DIR/tools/verify-native-artifacts.cjs" \
+            --project "$AUTOPILOT_ANDROID_DIR" --platform android --artifact "${candidates[0]}" \
+            | tee ci-native-results/native-download-verification.json
+          mkdir -p "$AUTOPILOT_ANDROID_DIR/app/libs"
+          install -m 0644 -- "${candidates[0]}" "$AUTOPILOT_ANDROID_DIR/app/libs/$NATIVE_AAR_FILE"
+          node "$AUTOPILOT_ANDROID_DIR/tools/verify-native-artifacts.cjs" \
+            --project "$AUTOPILOT_ANDROID_DIR" --platform android \
+            | tee ci-native-results/native-aar-verification.json
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -52,18 +138,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: '8.13'
-      - name: Verify pinned native core and build synthetic instrumentation
+      - name: Build synthetic native instrumentation and verify unit inventory
         shell: bash
         run: |
           set -euo pipefail
-          aar="$AUTOPILOT_ANDROID_DIR/app/libs/libmihomo-android-v0.3.11.aar"
-          mkdir -p "$(dirname "$aar")"
-          if [[ ! -f "$aar" ]]; then
-            curl --fail --location --retry 3 --connect-timeout 30 --max-time 600 \
-              'https://github.com/oviron/libmihomo-android/releases/download/v0.3.11/libmihomo-android-v0.3.11.aar' \
-              --output "$aar"
-          fi
-          printf '%s  %s\n' '01bc41748840c8200bbaf08c044ba8704e35303a3179b75a3cce8517c8944251' "$aar" | sha256sum --check | tee ci-native-results/native-aar-sha256.txt
           sdkmanager 'platforms;android-35' 'build-tools;35.0.0' > ci-native-results/sdk-install.log 2>&1
           gradle -p "$AUTOPILOT_ANDROID_DIR" --no-daemon --console=plain \
             :app:testDebugUnitTest :app:lintDebug :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest :probe:assembleDebug 2>&1 | tee ci-native-results/build.log

@@ -27,10 +27,25 @@ function zip(entries) {
   end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10); end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(offset, 16);
   return Buffer.concat([...locals, directory, end]);
 }
-const SOURCES = [['android/app/build.gradle', GRADLE], ['android/app/src/main/java/app/autopilot/android/VpnEngine.java', ENGINE]];
+function nativeFixture(source = Buffer.from('synthetic complete corresponding native source tar.gz bytes')) {
+  const aar = Buffer.from('synthetic custom Android AAR bytes'), windows = Buffer.from('synthetic custom Windows native core bytes');
+  const record = (file, bytes) => ({ file, sha256: HASH(bytes), sizeBytes: bytes.length });
+  const manifest = { schemaVersion: 1, version: 'v1.19.32-autopilot-fragment.1', upstreamCommit: 'a'.repeat(40), wrapperCommit: 'b'.repeat(40), capabilities: ['tcp-write-fragment-v1'],
+    windows: record('mihomo-autopilot-fragment.1-windows-amd64.exe', windows), android: record('libmihomo-android-v0.3.11-autopilot-fragment.1.aar', aar), source: record('autopilot-fragment.1-corresponding-source.tar.gz', source) };
+  const patch = { schemaVersion: 1, version: manifest.version, upstream: { commit: manifest.upstreamCommit }, wrapper: { commit: manifest.wrapperCommit }, capabilities: [...manifest.capabilities] };
+  const sources = [['android/native/artifact-manifest.json', JSON.stringify(manifest)], ['android/native/mihomo-patch.json', JSON.stringify(patch)], ['android/native/' + manifest.source.file, source]];
+  return { manifest, patch, aar, windows, source, sources };
+}
+const NATIVE = nativeFixture();
+const SOURCES = [['android/app/build.gradle', GRADLE], ['android/app/src/main/java/app/autopilot/android/VpnEngine.java', ENGINE], ...NATIVE.sources];
+function installNative(files, native = NATIVE) {
+  files.set(path.join(ROOT, 'android/app/libs', native.manifest.android.file), native.aar);
+  files.set(path.join(ROOT, 'vendor/mihomo/mihomo.exe'), native.windows);
+}
 function fixture() {
   const apk = Buffer.from('signed APK fixture bytes');
   const files = new Map(SOURCES.map(([name, content]) => [path.join(ROOT, ...name.split('/')), Buffer.from(content)]));
+  installNative(files);
   files.set(path.join(ROOT, 'dist/android/Autopilot-Android-0.1.2.apk'), apk);
   files.set(path.join(ROOT, 'dist/android/Autopilot-Android-0.1.2-source.zip'), zip(SOURCES));
   let verified = false;
@@ -57,9 +72,10 @@ function unifiedFixture({ desktopVersion = '0.4.0', exeVersion = '0.4.0', contra
   const gradle = GRADLE.replace('0.1.2', '0.4.0').replace('versionCode 3', 'versionCode 10');
   const geo = Buffer.alloc(4 * 1024 * 1024 + 7, 37), geoName = 'android/app/src/main/assets/geoip.metadb', geoManifest = 'android/app/src/main/assets/geoip-manifest.json';
   const contract = Buffer.from(JSON.stringify({ schemaVersion: 1, productVersion: contractVersion, androidVersionCode: 10 }));
-  const source = [[SOURCES[0][0], gradle], SOURCES[1], [geoName, geo], [geoManifest, JSON.stringify({ name: 'geoip.metadb', size: geo.length, sha256: HASH(geo) })], ['android/app/src/main/assets/product-contract.json', contract]];
+  const source = [[SOURCES[0][0], gradle], SOURCES[1], [geoName, geo], [geoManifest, JSON.stringify({ name: 'geoip.metadb', size: geo.length, sha256: HASH(geo) })], ['android/app/src/main/assets/product-contract.json', contract], ...NATIVE.sources];
   const desktop = { version: desktopVersion, productName: 'Autopilot', build: { appId: 'local.autopilot.proxy', productName: 'Autopilot', win: { target: ['portable', 'nsis'] } } };
   const files = new Map(source.map(([name, content]) => [path.join(ROOT, ...name.split('/')), Buffer.from(content)]));
+  installNative(files);
   files.set(path.join(ROOT, 'package.json'), Buffer.from(JSON.stringify(desktop)));
   files.set(path.join(ROOT, 'src/shared/product-contract.json'), Buffer.from(JSON.stringify({ schemaVersion: 1, productVersion: desktopContractVersion, androidVersionCode: 10 })));
   files.set(path.join(ROOT, 'dist/android/Autopilot-Android-0.4.0.apk'), Buffer.from('signed unified APK fixture bytes'));
@@ -102,9 +118,11 @@ test('release preparation emits the exact app updater contract and hashes the by
   const prepared = fixture();
   assert.equal(prepared.manifest.apkUrl, 'https://github.com/gohrayson/autopilot-android/releases/download/android-v0.1.2/Autopilot-Android-0.1.2.apk');
   assert.equal(prepared.manifest.sha256, HASH(prepared.assets[0].bytes));
-  assert.equal(prepared.sourceEntries, 2);
+  assert.equal(prepared.sourceEntries, SOURCES.length);
   assert.deepEqual(JSON.parse(prepared.assets[1].bytes), prepared.manifest);
-  assert.equal(prepared.assets[3].bytes.toString().split('\n').filter(Boolean).length, 3);
+  assert.equal(prepared.assets.at(-1).bytes.toString().split('\n').filter(Boolean).length, prepared.assets.length - 1);
+  assert.equal(prepared.assets[3].name, NATIVE.manifest.android.file);
+  assert.equal(prepared.assets[4].bytes.toString(), `${HASH(NATIVE.aar)}  ${NATIVE.manifest.android.file}\n`);
 });
 test('APK signer, package, version and SDK are pinned', () => {
   const signer = `Signer #1 certificate SHA-256 digest: ${publisher.CERTIFICATE}`;
@@ -132,7 +150,7 @@ test('dry-run preparation rejects a mislabeled old signed APK before touching pu
 });
 test('source archives reject stale files, account/signing data, traversal and duplicates', () => {
   const readLocal = name => Buffer.from(new Map(SOURCES).get(name) || 'private');
-  assert.equal(publisher.verifySourceZip(zip(SOURCES), VERSION, readLocal), 2);
+  assert.equal(publisher.verifySourceZip(zip(SOURCES), VERSION, readLocal), SOURCES.length);
   assert.throws(() => publisher.verifySourceZip(zip([[SOURCES[0][0], GRADLE.replace('0.1.2', '0.1.1')], SOURCES[1]]), VERSION, readLocal), /stale/);
   for (const name of ['android/private.jks', 'android/provider.enc', 'android/.env', 'android/.data/account.json', 'android/../secrets.txt', 'android/build/config.json']) assert.throws(() => publisher.verifySourceZip(zip([...SOURCES, [name, 'private']]), VERSION, readLocal), /Private/);
   assert.throws(() => publisher.verifySourceZip(zip([...SOURCES, SOURCES[0]]), VERSION, readLocal), /duplicate/);
@@ -169,9 +187,9 @@ test('draft mode uploads and verifies all assets without publishing', async () =
   const prepared = fixture(), fake = fakeApi(prepared);
   const result = await publisher.publishRelease(prepared, fake.api);
   assert.equal(result.published, false);
-  assert.equal(fake.calls.filter(call => call[0] === 'UPLOAD').length, 4);
+  assert.equal(fake.calls.filter(call => call[0] === 'UPLOAD').length, prepared.assets.length);
   assert.equal(fake.calls.some(call => call[0] === 'PATCH'), false);
-  assert.equal(fake.calls.filter(call => call[0] === 'GET' && call[1].startsWith('/releases/assets/')).length, 4);
+  assert.equal(fake.calls.filter(call => call[0] === 'GET' && call[1].startsWith('/releases/assets/')).length, prepared.assets.length);
 });
 test('publish becomes visible only after every remote digest and final draft are verified', async () => {
   const prepared = fixture(), fake = fakeApi(prepared);
@@ -200,7 +218,7 @@ test('hash mismatch, foreign upload origin and duplicate draft assets block publ
 test('unified release keeps Android schema and adds verified setup/portable/windows manifest with full checksums', () => {
   const prepared = unifiedFixture().prepare();
   assert.equal(prepared.tag, 'android-v0.4.0');assert.deepEqual(Object.keys(prepared.manifest), ['schemaVersion', 'packageName', 'versionName', 'versionCode', 'minSdk', 'apkUrl', 'sha256', 'sizeBytes', 'notes', 'publishedAt']);
-  assert.deepEqual(prepared.assets.map(asset => asset.name), ['Autopilot-Android-0.4.0.apk', 'latest.json', 'Autopilot-Android-0.4.0-source.zip', 'Autopilot-0.4.0-setup.exe', 'Autopilot-0.4.0-portable.exe', 'windows-latest.json', 'SHA256SUMS']);
+  assert.deepEqual(prepared.assets.map(asset => asset.name), ['Autopilot-Android-0.4.0.apk', 'latest.json', 'Autopilot-Android-0.4.0-source.zip', NATIVE.manifest.android.file, NATIVE.manifest.android.file + '.sha256', 'Autopilot-0.4.0-setup.exe', 'Autopilot-0.4.0-portable.exe', 'windows-latest.json', 'SHA256SUMS']);
   assert.deepEqual(Object.keys(prepared.windowsManifest).sort(), ['schemaVersion','packageName','arch','versionName','installerUrl','sha256','sizeBytes','notes','publishedAt'].sort());
   assert.equal(prepared.windowsManifest.packageName, 'local.autopilot.proxy');assert.equal(prepared.windowsManifest.arch, 'x64');
   const installer = prepared.assets.find(asset => asset.name.endsWith('-setup.exe'));
@@ -235,8 +253,39 @@ test('only exact pinned GeoIP entry may exceed ordinary source limit and it must
 });
 test('unified draft uploads all assets once and publication remains immutable with verified remote digests',async()=>{
   const prepared=unifiedFixture().prepare(),draft=fakeApi(prepared);const result=await publisher.publishRelease(prepared,draft.api);
-  assert.equal(result.published,false);assert.equal(result.windowsUpdateUrl,'https://github.com/gohrayson/autopilot-android/releases/latest/download/windows-latest.json');assert.equal(draft.calls.filter(call=>call[0]==='UPLOAD').length,7);assert.equal(draft.calls.some(call=>call[0]==='PATCH'),false);
+  assert.equal(result.published,false);assert.equal(result.windowsUpdateUrl,'https://github.com/gohrayson/autopilot-android/releases/latest/download/windows-latest.json');assert.equal(draft.calls.filter(call=>call[0]==='UPLOAD').length,prepared.assets.length);assert.equal(draft.calls.some(call=>call[0]==='PATCH'),false);
   const resumed=fakeApi(prepared,{draftExisting:true});await publisher.publishRelease(prepared,resumed.api,{publish:true});assert.equal(resumed.calls.some(call=>call[0]==='UPLOAD'||call[0]==='POST'),false);assert.equal(resumed.calls.at(-1)[0],'PATCH');
   const publicRelease=fakeApi(prepared,{existingPublic:true});await assert.rejects(publisher.publishRelease(prepared,publicRelease.api,{publish:true}),/overwrite/);assert.equal(publicRelease.calls.length,1);
   const mismatched=fakeApi(prepared,{draftExisting:true,mismatch:true});await assert.rejects(publisher.publishRelease(prepared,mismatched.api,{publish:true}),/differs/);assert.equal(mismatched.calls.some(call=>call[0]==='PATCH'),false);
+});
+
+test('publisher requires pinned native identities and exact AAR, Windows and corresponding-source bytes', () => {
+  for (const name of ['android/app/libs/' + NATIVE.manifest.android.file, 'vendor/mihomo/mihomo.exe', 'android/native/' + NATIVE.manifest.source.file]) {
+    const f = unifiedFixture(), key = path.join(ROOT, ...name.split('/'));
+    const original = f.files.get(key); f.files.set(key, Buffer.alloc(original.length, 45));
+    assert.throws(f.prepare, /SHA-256/);
+    f.files.delete(key); assert.throws(f.prepare, /missing/);
+  }
+  const f = unifiedFixture();
+  f.files.set(path.join(ROOT, 'android/native/mihomo-patch.json'), Buffer.from(JSON.stringify({ ...NATIVE.patch, capabilities: [] })));
+  assert.throws(f.prepare, /capability/);
+});
+
+test('source ZIP requires pinned manifest, patch and full native source, with only the exact tar path above ordinary limit', () => {
+  const large = nativeFixture(Buffer.alloc(4 * 1024 * 1024 + 1, 37));
+  const source = [...SOURCES.slice(0, 2), ...large.sources];
+  const readLocal = name => { const bytes = new Map(source).get(name); return bytes === undefined ? null : Buffer.from(bytes); };
+  assert.equal(publisher.verifySourceZip(zip(source), VERSION, readLocal), source.length);
+  for (const required of large.sources.map(([name]) => name)) assert.throws(() => publisher.verifySourceZip(zip(source.filter(([name]) => name !== required)), VERSION, readLocal), /must include/);
+  for (const name of ['android/native/other.tar.gz', 'android/native/Autopilot-fragment.1-corresponding-source.tar.gz']) assert.throws(() => publisher.verifySourceZip(zip([...source, [name, large.source]]), VERSION, readLocal), /Unsafe|casing/);
+  const wrongPin = source.map(([name, bytes]) => name.endsWith('artifact-manifest.json') ? [name, JSON.stringify({ ...large.manifest, source: { ...large.manifest.source, sha256: '0'.repeat(64) } })] : [name, bytes]);
+  assert.throws(() => publisher.verifySourceZip(zip(wrongPin), VERSION, name => Buffer.from(new Map(wrongPin).get(name))), /SHA-256/);
+  const oversize = zip(source), end = oversize.length - 22;
+  let at = oversize.readUInt32LE(end + 16);
+  while (at < end) {
+    const length = oversize.readUInt16LE(at + 28), name = oversize.subarray(at + 46, at + 46 + length).toString();
+    if (name === 'android/native/' + large.manifest.source.file) { oversize.writeUInt32LE(128 * 1024 * 1024 + 1, at + 24); break; }
+    at += 46 + length + oversize.readUInt16LE(at + 30) + oversize.readUInt16LE(at + 32);
+  }
+  assert.throws(() => publisher.verifySourceZip(oversize, VERSION, readLocal), /Unsafe/);
 });

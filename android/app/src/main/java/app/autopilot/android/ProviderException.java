@@ -14,6 +14,9 @@ public final class ProviderException extends Exception {
         values.put("INVALID_INPUT", "Enter a valid email and password.");
         values.put("INVALID_RESPONSE", "The provider returned a response that could not be verified.");
         values.put("INVALID_SUBSCRIPTION", "The provider returned an invalid subscription.");
+        values.put("INVALID_SUBSCRIPTION_URL", "Enter the HTTPS subscription URL from your V1VPN dashboard.");
+        values.put("SUBSCRIPTION_UNAVAILABLE", "V1VPN rejected the subscription URL. Check the URL in your dashboard. Cached nodes were kept.");
+        values.put("REDIRECT_REJECTED", "The provider redirected the subscription request. Autopilot kept the cached nodes.");
         values.put("INVALID_CREDENTIALS", "The provider rejected the email or password.");
         values.put("AUTH_REQUIRED", "Sign in to this provider again.");
         values.put("SESSION_EXPIRED", "The account session expired. Sign in again.");
@@ -33,7 +36,7 @@ public final class ProviderException extends Exception {
         values.put("ANDROID_VERIFICATION_REQUIRED", "Octohide requires verification in its own Android app.");
         values.put("CREDENTIAL_STORE", "Android could not save the account securely. Unlock this device and retry.");
         values.put("IMPORT_INVALID", "Choose a valid Clash JSON/YAML subscription or WireGuard configuration without command hooks.");
-        values.put("UNKNOWN_PROVIDER", "Choose OneVPN or Octohide.");
+        values.put("UNKNOWN_PROVIDER", "Choose OneVPN or Octohide, or configure V1VPN with its subscription URL.");
         MESSAGES = Collections.unmodifiableMap(values);
     }
 

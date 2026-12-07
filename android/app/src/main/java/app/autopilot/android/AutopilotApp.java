@@ -173,9 +173,10 @@ public final class AutopilotApp extends Application {
                 .append("Recorded usage storage: ").append(traffic==null?"unavailable":traffic.optString("persistence","unavailable")).append("\n");}
         if(updates!=null)out.append(updates.diagnostic());
         JSONArray skipped=s.optJSONArray("skippedNodes");if(skipped!=null&&skipped.length()>0)out.append("Skipped diagnostics: ").append(skipped).append("\n");
-        for(String p:List.of("onevpn","octohide","import")){
+        for(String p:List.of("onevpn","v1vpn","octohide","import")){
             JSONObject a=providers.status(p);out.append(p).append(": ").append(a.optString("phase")).append(" / ").append(a.optString("code")).append(" / ").append(a.optInt("nodeCount")).append(" nodes\n");
             out.append("Retry: ").append(a.optLong("retryAt")).append("\n");
+            if ("v1vpn".equals(p)) out.append("Unsupported subscription entries: ").append(a.optInt("skippedCount")).append(" / ").append(a.optJSONObject("skipReasons")).append("\n");
             JSONObject last=a.optJSONObject("lastDiagnostic");
             if(last!=null)out.append("Last diagnostic: ").append(last).append("\n");
         }
@@ -190,3 +191,4 @@ public final class AutopilotApp extends Application {
         return out.length()==0?"No events recorded.":out.toString();
     }
 }
+

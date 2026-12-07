@@ -11,13 +11,27 @@ if(-not (Get-Command java -ErrorAction SilentlyContinue)){throw 'Install JDK 17 
 if(-not $env:ANDROID_HOME){throw 'Set ANDROID_HOME to an Android SDK with platform 35 and build-tools 35.'}
 $gradle=(Get-Command gradle.bat -ErrorAction SilentlyContinue).Source
 if(-not $gradle){throw 'Install Gradle 8.13 or provision .data/android-tools first.'}
-$aar=Join-Path $projectRoot 'app\libs\libmihomo-android-v0.3.11.aar'
-$expected='01bc41748840c8200bbaf08c044ba8704e35303a3179b75a3cce8517c8944251'
+$node=(Get-Command node -CommandType Application -ErrorAction Stop).Source
+$nativeVerifier=Join-Path $PSScriptRoot 'verify-native-artifacts.cjs'
+$nativeMetadata=& $node $nativeVerifier --project $projectRoot --metadata-only
+if($LASTEXITCODE -ne 0){throw 'Pinned native artifact metadata validation failed.'}
+$nativeManifest=($nativeMetadata | ConvertFrom-Json).manifest
+$aar=Join-Path (Join-Path $projectRoot 'app\libs') $nativeManifest.android.file
 if(-not (Test-Path -LiteralPath $aar)){
     New-Item -ItemType Directory -Force (Split-Path $aar) | Out-Null
-    Invoke-WebRequest -UseBasicParsing 'https://github.com/oviron/libmihomo-android/releases/download/v0.3.11/libmihomo-android-v0.3.11.aar' -OutFile $aar
+    $temporaryAar=$aar+'.'+[Guid]::NewGuid().ToString('N')+'.download'
+    try{
+        $nativeUrl='https://github.com/gohrayson/autopilot-android/releases/download/android-v'+$versionName+'/'+$nativeManifest.android.file
+        Invoke-WebRequest -UseBasicParsing $nativeUrl -OutFile $temporaryAar -TimeoutSec 600
+        & $node $nativeVerifier --project $projectRoot --platform android --artifact $temporaryAar
+        if($LASTEXITCODE -ne 0){throw 'Downloaded custom Android native core does not match the canonical pin.'}
+        Move-Item -LiteralPath $temporaryAar -Destination $aar
+    }finally{
+        if(Test-Path -LiteralPath $temporaryAar){Remove-Item -LiteralPath $temporaryAar -Force}
+    }
 }
-if((Get-FileHash -LiteralPath $aar -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected){throw 'Android native core checksum mismatch.'}
+& $node $nativeVerifier --project $projectRoot --platform android
+if($LASTEXITCODE -ne 0){throw 'Android native core validation failed.'}
 $priorKeyPath=$env:AUTOPILOT_KEYSTORE_PATH
 $priorKeyPassword=$env:AUTOPILOT_KEYSTORE_PASSWORD
 try{

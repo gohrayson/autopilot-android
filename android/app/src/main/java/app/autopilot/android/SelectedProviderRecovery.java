@@ -16,7 +16,7 @@ final class SelectedProviderRecovery {
     /** Controller only. A partial origin incident needs a freshly proved replacement
      * before it can be attributed to this node rather than the application service. */
     boolean confirmed(ConnectionWatchdog.Snapshot snapshot,Node failed,ConnectionWatchdog.Code code,boolean comparativeReplacementVerified){
-        if(snapshot==null||failed==null||!List.of("onevpn","octohide").contains(failed.provider)||!snapshot.nodeId.equals(failed.id))return false;
+        if(snapshot==null||failed==null||!List.of("onevpn","v1vpn","octohide").contains(failed.provider)||!snapshot.nodeId.equals(failed.id))return false;
         if(code!=ConnectionWatchdog.Code.CONFIRMED_FAILED&&!(code==ConnectionWatchdog.Code.CONFIRMED_PARTIAL_FAILED&&comparativeReplacementVerified))return false;
         if(snapshot.equals(lastRequested))return false;
         if(!"octohide".equals(failed.provider)&&(catalog==null||code!=ConnectionWatchdog.Code.CONFIRMED_FAILED))return false;
@@ -29,3 +29,4 @@ final class SelectedProviderRecovery {
         catch(RuntimeException failure){try{onError.run();}catch(RuntimeException ignored){}return false;}
     }
 }
+
