@@ -28,16 +28,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  static-android:
+  fetch-inputs:
     if: github.repository == 'gohrayson/autopilot-android'
+    # GitHub draft visibility requires push access. This job only fetches fixed
+    # pinned inputs and runs the official artifact uploader; no compiler/tool code.
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      BLUTTER_COMMIT: 4a60ac648bf448c5a7596437243bcd0b9376fdf0
-      DART_COMMIT: 55d746718c14bd0a82147d1b5e2de5a5f22b1d5e
-      CMAKE_BUILD_PARALLEL_LEVEL: '2'
-      CC: gcc-13
-      CXX: g++-13
+    timeout-minutes: 10
     steps:
       - name: Verify owned private draft and download only pinned libraries
         shell: bash
@@ -114,6 +112,59 @@ jobs:
                      'draftVerified': True, 'applicationExecuted': False, 'providerRequestsMade': False}
           (root / 'static-results' / 'input-receipt.json').write_text(json.dumps(receipt, indent=2))
           print('PINNED_ANDROID_INPUTS_VERIFIED draft=true libraries=2 noApplicationExecution=true')
+          PY
+      - name: Stage only verified inputs for the read-only analysis job
+        uses: actions/upload-artifact@v6
+        with:
+          name: onevpn-154-identity-inputs-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            input-libraries/libapp.so
+            input-libraries/libflutter.so
+            static-results/input-receipt.json
+  static-android:
+    if: github.repository == 'gohrayson/autopilot-android'
+    needs: fetch-inputs
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BLUTTER_COMMIT: 4a60ac648bf448c5a7596437243bcd0b9376fdf0
+      DART_COMMIT: 55d746718c14bd0a82147d1b5e2de5a5f22b1d5e
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      CC: gcc-13
+      CXX: g++-13
+    steps:
+      - name: Download same-run verified static inputs
+        uses: actions/download-artifact@v5
+        with:
+          name: onevpn-154-identity-inputs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .
+      - name: Reverify raw library bytes before any compiler or analyzer code
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          root = pathlib.Path.cwd()
+          receipt = json.loads((root / 'static-results/input-receipt.json').read_text())
+          assert receipt['workflowHead'] == os.environ['GITHUB_SHA'] and receipt['draftVerified'] is True
+          assert receipt['apkSha256'] == 'd1bc9932f9c89c0608406ed8774c1b42d2461fad2e78f77c48624a3d24dbbe2e'
+          expected = {
+              'libapp.so': (12321712, '01e192f7a0d4156e847e62b49d10587f9a8ddbba797a0aeea76c6f9d5219a991'),
+              'libflutter.so': (11107920, 'ff60911a10d881d7211bb7e6135159c6ddc90d18e6c177eea60bb3fe797b2888'),
+          }
+          assert {file.name for file in (root / 'input-libraries').iterdir()} == set(expected)
+          for filename, (size, digest) in expected.items():
+              file = root / 'input-libraries' / filename
+              assert file.is_file() and not file.is_symlink() and file.stat().st_size == size
+              data = file.read_bytes()
+              assert hashlib.sha256(data).hexdigest() == digest
+              assert data[:6] == b'\x7fELF\x02\x01' and int.from_bytes(data[18:20], 'little') == 183
+              assert receipt['inputs'][filename]['sha256'] == digest and receipt['inputs'][filename]['size'] == size
+          print('SAME_RUN_INPUT_BYTES_REVERIFIED compilerJobContentsRead=true')
           PY
       - name: Install free analysis compiler and dependencies on hosted runner
         shell: bash
