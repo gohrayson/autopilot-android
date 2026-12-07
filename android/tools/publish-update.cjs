@@ -311,11 +311,12 @@ async function publishRelease(prepared, api, { publish = false } = {}) {
     verifyAsset(await api.get(`/releases/assets/${remote.id}`), asset, release.id);
   }
   const completed = await api.get(`/releases/${release.id}`);
-  if (!completed || completed.draft !== true || completed.tag_name !== prepared.tag || !Array.isArray(completed.assets) || completed.assets.length !== prepared.assets.length) fail('Draft changed before final verification.');
+  if (!completed || completed.id !== release.id || completed.url !== release.url || completed.draft !== true || completed.tag_name !== prepared.tag || !Array.isArray(completed.assets) || completed.assets.length !== prepared.assets.length) fail('Draft changed before final verification.');
   for (const asset of prepared.assets) verifyAsset(completed.assets.find(remote => remote.name === asset.name), asset, release.id);
   if (publish) {
-    release = await api.patch(`/releases/${release.id}`, { draft: false, make_latest: 'true', body: prepared.manifest.notes });
-    if (release.draft !== false || release.tag_name !== prepared.tag) fail('Unexpected GitHub publication response; inspect the release before retrying.');
+    const releaseId = release.id;
+    release = await api.patch(`/releases/${releaseId}`, { tag_name: prepared.tag, draft: false, prerelease: false, make_latest: 'true', body: prepared.manifest.notes });
+    if (!release || release.id !== releaseId || release.url !== `${API_ROOT}/releases/${releaseId}` || release.draft !== false || release.prerelease !== false || release.tag_name !== prepared.tag) fail('Unexpected GitHub publication response; inspect the release before retrying.');
   }
   return { published: publish, releaseUrl: `https://github.com/${OWNER}/${REPO}/releases/tag/${prepared.tag}`, updateUrl: `https://github.com/${OWNER}/${REPO}/releases/latest/download/latest.json`,
     ...(prepared.windowsManifest ? { windowsUpdateUrl: `https://github.com/${OWNER}/${REPO}/releases/latest/download/windows-latest.json` } : {}) };

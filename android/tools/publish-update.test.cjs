@@ -85,11 +85,11 @@ function unifiedFixture({ desktopVersion = '0.4.0', exeVersion = '0.4.0', contra
   return { files, read, source, version: publisher.parseVersion(gradle), prepare: () => publisher.prepareRelease({ root: ROOT, read, now: new Date('2026-10-23T00:00:00Z'), notes: 'Unify desktop and Android functionality.', verifyApk() {} }) };
 }
 
-function fakeApi(prepared, { existingPublic = false, draftExisting = false, mismatch = false, badUploadOrigin = false, duplicate = false } = {}) {
+function fakeApi(prepared, { existingPublic = false, draftExisting = false, mismatch = false, badUploadOrigin = false, duplicate = false, publicationResponse = {} } = {}) {
   const calls = [];
   let release = (draftExisting || existingPublic) ? makeRelease(!existingPublic) : null;
   let assets = [];
-  function makeRelease(draft = true) { return { id: 71, draft, tag_name: prepared.tag, url: `${BASE}/releases/71`, upload_url: `${badUploadOrigin ? 'https://attacker.invalid' : 'https://uploads.github.com'}/repos/gohrayson/autopilot-android/releases/71/assets{?name,label}` }; }
+  function makeRelease(draft = true) { return { id: 71, draft, prerelease: false, tag_name: prepared.tag, url: `${BASE}/releases/71`, upload_url: `${badUploadOrigin ? 'https://attacker.invalid' : 'https://uploads.github.com'}/repos/gohrayson/autopilot-android/releases/71/assets{?name,label}` }; }
   function remote(asset, index) { return { id: 100 + index, name: asset.name, state: 'uploaded', size: asset.size, digest: `sha256:${mismatch ? '0'.repeat(64) : asset.sha256}`, browser_download_url: `https://github.com/gohrayson/autopilot-android/releases/download/${prepared.tag}/${asset.name}` }; }
   if (draftExisting) assets = prepared.assets.map(remote);
   if (duplicate && assets.length) assets.push({ ...assets[0], id: 999 });
@@ -104,7 +104,12 @@ function fakeApi(prepared, { existingPublic = false, draftExisting = false, mism
     },
     async post(suffix, value) { calls.push(['POST', suffix, value]); release = makeRelease(); return release; },
     async upload(template, id, asset) { calls.push(['UPLOAD', asset.name]); const value = remote(asset, assets.length); assets.push(value); return value; },
-    async patch(suffix, value) { calls.push(['PATCH', suffix, value]); release = { ...release, ...value }; return release; },
+    async patch(suffix, value) {
+      calls.push(['PATCH', suffix, value]);
+      // Model the observed GitHub draft rewrite when tag_name is omitted.
+      release = { ...release, ...value, ...(!Object.hasOwn(value, 'tag_name') ? { tag_name: 'untagged-fixture' } : {}), ...publicationResponse };
+      return release;
+    },
   } };
 }
 
@@ -195,8 +200,28 @@ test('publish becomes visible only after every remote digest and final draft are
   const prepared = fixture(), fake = fakeApi(prepared);
   const result = await publisher.publishRelease(prepared, fake.api, { publish: true });
   assert.equal(result.published, true);
-  assert.deepEqual(fake.calls.at(-1), ['PATCH', '/releases/71', { draft: false, make_latest: 'true', body: prepared.manifest.notes }]);
+  assert.deepEqual(fake.calls.at(-1), ['PATCH', '/releases/71', { tag_name: prepared.tag, draft: false, prerelease: false, make_latest: 'true', body: prepared.manifest.notes }]);
   assert.deepEqual(fake.calls.at(-2), ['GET', '/releases/71']);
+});
+
+test('publication explicitly preserves the immutable updater tag when omitted-tag PATCH would rewrite it', async () => {
+  const prepared = fixture(), omitted = fakeApi(prepared, { draftExisting: true });
+  const rewritten = await omitted.api.patch('/releases/71', { draft: false, prerelease: false });
+  assert.equal(rewritten.tag_name, 'untagged-fixture');
+  const protectedDraft = fakeApi(prepared, { draftExisting: true });
+  assert.equal((await publisher.publishRelease(prepared, protectedDraft.api, { publish: true })).published, true);
+  const final = await protectedDraft.api.get('/releases/71');
+  assert.equal(final.tag_name, prepared.tag); assert.equal(final.draft, false); assert.equal(final.prerelease, false);
+  assert.ok(prepared.manifest.apkUrl.includes('/releases/download/' + final.tag_name + '/'));
+});
+
+test('publication rejects changed release IDs, tags, API origins or nonstable response flags', async () => {
+  const prepared = fixture();
+  for (const publicationResponse of [{ id: 72 }, { tag_name: 'untagged-fixture' }, { url: `${BASE}/releases/72` }, { draft: true }, { prerelease: true }, { prerelease: undefined }]) {
+    const fake = fakeApi(prepared, { draftExisting: true, publicationResponse });
+    await assert.rejects(publisher.publishRelease(prepared, fake.api, { publish: true }), /publication response/);
+    assert.equal(fake.calls.filter(call => call[0] === 'PATCH').length, 1);
+  }
 });
 test('matching drafts resume without duplicate uploads; public releases are immutable', async () => {
   const prepared = fixture(), resumed = fakeApi(prepared, { draftExisting: true });
