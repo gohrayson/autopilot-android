@@ -1,0 +1,213 @@
+name: OneVPN Android identity static analysis
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: Owned unpublished analysis draft release ID
+        required: true
+        type: string
+      libapp_asset_id:
+        description: Verified private libapp input asset ID
+        required: true
+        type: string
+      libflutter_asset_id:
+        description: Verified private libflutter input asset ID
+        required: true
+        type: string
+      expected_head:
+        description: Exact reviewed workflow commit SHA
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: onevpn-identity-static
+  cancel-in-progress: false
+
+jobs:
+  static-android:
+    if: github.repository == 'gohrayson/autopilot-android'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BLUTTER_COMMIT: 4a60ac648bf448c5a7596437243bcd0b9376fdf0
+      DART_COMMIT: 55d746718c14bd0a82147d1b5e2de5a5f22b1d5e
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      CC: gcc-13
+      CXX: g++-13
+    steps:
+      - name: Verify owned private draft and download only pinned libraries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXPECTED_HEAD: ${{ inputs.expected_head }}
+          INPUT_RELEASE_ID: ${{ inputs.release_id }}
+          INPUT_LIBAPP_ID: ${{ inputs.libapp_asset_id }}
+          INPUT_LIBFLUTTER_ID: ${{ inputs.libflutter_asset_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p static-results/focused input-libraries
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, urllib.error, urllib.parse, urllib.request
+          root = pathlib.Path.cwd()
+          assert os.environ['GITHUB_REPOSITORY'] == 'gohrayson/autopilot-android'
+          assert re.fullmatch('[a-f0-9]{40}', os.environ['EXPECTED_HEAD'])
+          assert os.environ['GITHUB_SHA'] == os.environ['EXPECTED_HEAD'], 'Workflow source changed'
+          for key in ['INPUT_RELEASE_ID', 'INPUT_LIBAPP_ID', 'INPUT_LIBFLUTTER_ID']:
+              assert re.fullmatch('[1-9][0-9]{0,15}', os.environ[key]), 'Invalid numeric analysis input'
+          release_id = int(os.environ['INPUT_RELEASE_ID'])
+          expected = {
+              'libapp.so': {'id': int(os.environ['INPUT_LIBAPP_ID']), 'name': 'onevpn-154-libapp.so', 'size': 12321712, 'sha256': '01e192f7a0d4156e847e62b49d10587f9a8ddbba797a0aeea76c6f9d5219a991'},
+              'libflutter.so': {'id': int(os.environ['INPUT_LIBFLUTTER_ID']), 'name': 'onevpn-154-libflutter.so', 'size': 11107920, 'sha256': 'ff60911a10d881d7211bb7e6135159c6ddc90d18e6c177eea60bb3fe797b2888'},
+          }
+          assert len({value['id'] for value in expected.values()}) == 2
+          api = 'https://api.github.com/repos/gohrayson/autopilot-android'
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, request, fp, code, msg, headers, newurl):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect)
+          def request(url, accept, authenticated):
+              parsed = urllib.parse.urlsplit(url)
+              assert parsed.scheme == 'https' and not parsed.username and not parsed.password and not parsed.fragment
+              if authenticated:
+                  assert parsed.netloc == 'api.github.com' and parsed.path.startswith('/repos/gohrayson/autopilot-android/')
+              else:
+                  assert parsed.hostname in ['release-assets.githubusercontent.com', 'objects.githubusercontent.com'] or parsed.hostname.endswith('.blob.core.windows.net')
+              headers = {'User-Agent': 'Autopilot-static-artifact-verification', 'Accept': accept}
+              if authenticated:
+                  headers['Authorization'] = 'Bearer ' + os.environ['GH_TOKEN']
+              try:
+                  return opener.open(urllib.request.Request(url, headers=headers), timeout=120)
+              except urllib.error.HTTPError as error:
+                  if error.code == 302:
+                      return error
+                  raise RuntimeError('Authenticated artifact request failed HTTP ' + str(error.code)) from None
+          with request(api + '/releases/' + str(release_id), 'application/vnd.github+json', True) as response:
+              assert response.status == 200
+              release = json.loads(response.read(256 * 1024 + 1))
+          assert release['id'] == release_id and release['draft'] is True and release['prerelease'] is True
+          assert release['tag_name'].startswith('analysis-onevpn-154-static-') and release['target_commitish'] == os.environ['EXPECTED_HEAD']
+          assert len(release['assets']) == 2
+          for filename, pin in expected.items():
+              candidates = [asset for asset in release['assets'] if asset['id'] == pin['id']]
+              assert len(candidates) == 1
+              asset = candidates[0]
+              assert asset['name'] == pin['name'] and asset['state'] == 'uploaded' and asset['size'] == pin['size']
+              assert asset['digest'] == 'sha256:' + pin['sha256']
+              response = request(api + '/releases/assets/' + str(pin['id']), 'application/octet-stream', True)
+              if response.status == 302:
+                  location = response.headers['Location']
+                  response.close()
+                  response = request(location, 'application/octet-stream', False)
+              with response:
+                  assert response.status == 200
+                  data = response.read(pin['size'] + 1)
+              assert len(data) == pin['size'] and hashlib.sha256(data).hexdigest() == pin['sha256']
+              assert data[:6] == b'\x7fELF\x02\x01' and int.from_bytes(data[18:20], 'little') == 183
+              (root / 'input-libraries' / filename).write_bytes(data)
+          receipt = {'apkSha256': 'd1bc9932f9c89c0608406ed8774c1b42d2461fad2e78f77c48624a3d24dbbe2e',
+                     'packageName': 'top.proxy101.onevpn', 'versionName': '1.5.4', 'versionCode': 2026114701,
+                     'releaseId': release_id, 'workflowHead': os.environ['EXPECTED_HEAD'], 'inputs': expected,
+                     'draftVerified': True, 'applicationExecuted': False, 'providerRequestsMade': False}
+          (root / 'static-results' / 'input-receipt.json').write_text(json.dumps(receipt, indent=2))
+          print('PINNED_ANDROID_INPUTS_VERIFIED draft=true libraries=2 noApplicationExecution=true')
+          PY
+      - name: Install free analysis compiler and dependencies on hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq > static-results/apt-update.log 2>&1
+          sudo apt-get install -y --no-install-recommends gcc-13 g++-13 build-essential git cmake ninja-build pkg-config libicu-dev libcapstone-dev python3-pyelftools python3-requests > static-results/apt-install.log 2>&1
+          {
+            uname -a
+            g++-13 --version
+            cmake --version
+            ninja --version
+            python3 --version
+            pkg-config --modversion capstone icu-uc
+          } > static-results/tool-versions.txt
+      - name: Build pinned matching analyzer with at most two compile jobs and deserialize snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q analyzer
+          git -C analyzer remote add origin https://github.com/worawit/blutter.git
+          git -C analyzer fetch --depth=1 origin "$BLUTTER_COMMIT" > static-results/blutter-fetch.log 2>&1
+          git -C analyzer checkout --detach FETCH_HEAD >> static-results/blutter-fetch.log 2>&1
+          test "$(git -C analyzer rev-parse HEAD)" = "$BLUTTER_COMMIT"
+          mkdir -p bounded-tools
+          cat > bounded-tools/ninja <<'SH'
+          #!/bin/sh
+          exec /usr/bin/ninja "$@" -j2
+          SH
+          chmod +x bounded-tools/ninja
+          export PATH="$GITHUB_WORKSPACE/bounded-tools:$PATH"
+          export BOUNDED_NINJA="$GITHUB_WORKSPACE/bounded-tools/ninja"
+          python3 -u - <<'PY' 2>&1 | tee static-results/analyzer-build-and-deserialize.log
+          import hashlib, json, os, pathlib, subprocess, sys
+          root = pathlib.Path.cwd()
+          sys.path.insert(0, str(root / 'analyzer'))
+          import blutter
+          import dartvm_fetch_build as dart
+          blutter.NINJA_CMD = dart.NINJA_CMD = os.environ['BOUNDED_NINJA']
+          info = blutter.get_dart_lib_info(str(root / 'input-libraries/libapp.so'), str(root / 'input-libraries/libflutter.so'))
+          assert (info.version, info.snapshot_hash, info.os_name, info.arch, info.has_compressed_ptrs) == ('3.10.3', '1ce86630892e2dca9a8543fdb8ed8e22', 'android', 'arm64', True), 'Unexpected Dart/snapshot/target identity'
+          source = dart.checkout_dart(info)
+          dart_head = subprocess.check_output(['git', '-C', source, 'rev-parse', 'HEAD'], text=True).strip()
+          assert dart_head == os.environ['DART_COMMIT'], 'Dart tag differs from reviewed exact source commit'
+          provenance = {'blutterCommit': os.environ['BLUTTER_COMMIT'], 'dartCommit': dart_head, 'dartVersion': info.version,
+                        'snapshotHash': info.snapshot_hash, 'target': 'android_arm64', 'compressedPointers': True, 'maxCompileJobs': 2,
+                        'mode': 'static snapshot deserialization; application entry point never invoked'}
+          (root / 'static-results/tool-source-provenance.json').write_text(json.dumps(provenance, indent=2))
+          dart.cmake_dart(info, source)
+          tool = blutter.BlutterInput(str(root / 'input-libraries/libapp.so'), info, str(root / 'full-static-output'), True, False, False)
+          blutter.cmake_blutter(tool)
+          executable = pathlib.Path(tool.blutter_file)
+          provenance['analyzerExecutableSha256'] = hashlib.sha256(executable.read_bytes()).hexdigest()
+          (root / 'static-results/tool-source-provenance.json').write_text(json.dumps(provenance, indent=2))
+          subprocess.run([str(executable), '-i', str(root / 'input-libraries/libapp.so'), '-o', str(root / 'full-static-output')], check=True)
+          print('MATCHING_DART_STATIC_DESERIALIZATION_PASS applicationExecuted=false providerRequestsMade=false')
+          PY
+      - name: Retain focused identity and login evidence without duplicate binary inputs
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, pathlib, re, shutil
+          root = pathlib.Path.cwd()
+          source = root / 'full-static-output/asm'
+          selected = []
+          if source.is_dir():
+              for file in source.rglob('*.dart'):
+                  relative = file.relative_to(source).as_posix()
+                  wanted = relative in ['fl_clash/common/app_info_interceptor.dart', 'fl_clash/services/auth_service.dart', 'fl_clash/common/api_client.dart', 'fl_clash/common/api_hosts.dart'] or relative.startswith(('package_info_plus/', 'package_info_plus_platform_interface/', 'device_info_plus/', 'device_info_plus_platform_interface/'))
+                  if not wanted:
+                      continue
+                  destination = root / 'static-results/focused/asm' / relative
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copyfile(file, destination)
+                  selected.append({'file': relative, 'bytes': file.stat().st_size, 'sha256': hashlib.sha256(file.read_bytes()).hexdigest()})
+          pool = root / 'full-static-output/pp.txt'
+          if pool.is_file():
+              pattern = re.compile(r'X-App-Version|X-App-Build|X-Platform|X-OS-Version|X-Device-Model|OneVPN/|android_app|windows_app|"Android"|"unknown"')
+              lines = [str(index) + ':' + line for index, line in enumerate(pool.read_text(errors='replace').splitlines(), 1) if pattern.search(line)]
+              (root / 'static-results/focused/selected-pool-literals.txt').write_text('\n'.join(lines) + '\n')
+          required = ['fl_clash/common/app_info_interceptor.dart', 'fl_clash/services/auth_service.dart', 'fl_clash/common/api_client.dart']
+          missing = [name for name in required if not any(item['file'] == name for item in selected)]
+          (root / 'static-results/focused-inventory.json').write_text(json.dumps({'files': selected, 'missingRequired': missing, 'fullDumpIncluded': False, 'inputLibrariesIncluded': False, 'providerRequestsMade': False}, indent=2))
+          print('FOCUSED_STATIC_EVIDENCE files=' + str(len(selected)) + ' missingRequired=' + str(len(missing)) + ' inputLibrariesIncluded=false')
+          if missing:
+              raise SystemExit('Required static identity/login/API module was not recovered')
+          PY
+      - name: Preserve authenticated focused analysis and compiler evidence for one day
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: onevpn-154-identity-static-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 1
+          if-no-files-found: error
+          path: static-results/**
