@@ -1,11 +1,14 @@
 package app.autopilot.android;
 
 import org.json.JSONObject;
+import org.json.JSONArray;
 import org.junit.Test;
 import java.nio.charset.StandardCharsets;
 import java.net.URLEncoder;
 import java.io.InputStream;
+import java.math.BigDecimal;
 import java.util.Base64;
+import java.util.Iterator;
 import java.util.List;
 import static org.junit.Assert.*;
 
@@ -22,6 +25,25 @@ public final class V1SubscriptionTest {
     private interface Job { void run() throws Exception; }
     private static void rejected(String code, Job job) throws Exception {
         try { job.run(); fail("Expected rejection"); } catch (ProviderException error) { assertEquals(code, error.code); assertFalse(error.getMessage().contains(UUID)); }
+    }
+    private static void assertJsonEquals(String path, Object expected, Object actual) throws Exception {
+        if (expected instanceof JSONObject) {
+            assertTrue(path, actual instanceof JSONObject);
+            JSONObject left = (JSONObject) expected, right = (JSONObject) actual;
+            assertEquals(path, left.length(), right.length());
+            for (Iterator<String> keys = left.keys(); keys.hasNext();) {
+                String key = keys.next();
+                assertTrue(path + "." + key, right.has(key));
+                assertJsonEquals(path + "." + key, left.get(key), right.get(key));
+            }
+        } else if (expected instanceof JSONArray) {
+            assertTrue(path, actual instanceof JSONArray);
+            JSONArray left = (JSONArray) expected, right = (JSONArray) actual;
+            assertEquals(path, left.length(), right.length());
+            for (int i = 0; i < left.length(); i++) assertJsonEquals(path + "[" + i + "]", left.get(i), right.get(i));
+        } else if (expected instanceof Number && actual instanceof Number) {
+            assertEquals(path, 0, new BigDecimal(expected.toString()).compareTo(new BigDecimal(actual.toString())));
+        } else assertEquals(path, expected, actual);
     }
     @Test public void officialUrlHasExactAllowlistedAuthorityPathAndCredentialQuery() throws Exception {
         for (String host : V1Subscription.HOSTS) assertEquals("https://" + host + "/api/subscription?user=0123456789abcdef01234567", V1Subscription.validateUrl("https://" + host + ":443/api/subscription?user=0123456789abcdef01234567"));
@@ -77,7 +99,7 @@ public final class V1SubscriptionTest {
             JSONObject item = valid.getJSONObject(i);
             Object fm = item.get("fm");
             JSONObject actual = V1Fragment.parse(fm instanceof String ? (String) fm : fm.toString());
-            assertTrue(item.getString("name"), item.getJSONObject("expected").similar(actual));
+            assertJsonEquals(item.getString("name"), item.getJSONObject("expected"), actual);
         }
         org.json.JSONArray invalid = fixture.getJSONArray("invalid");
         for (int i = 0; i < invalid.length(); i++) {
