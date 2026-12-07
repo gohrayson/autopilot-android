@@ -63,7 +63,7 @@ import xml.etree.ElementTree as ET
 root = Path(sys.argv[1]) / "app/build/outputs/androidTest-results/connected"
 selected = {
     "app.autopilot.android.V1SubscriptionNativeRuntimeTest": {"productionV1ProfilePreservesNativeFragmentation"},
-    "app.autopilot.android.V1SubscriptionUiTest": {"subscriptionInputIsMaskedUnsavedAndClearedOnCancel", "subscriptionUrlAndNodesAreEncryptedWithDigitIdentifier"},
+    "app.autopilot.android.V1SubscriptionUiTest": {"sharedProviderPasswordsAreMaskedAndCancelDoesNotSignIn", "subscriptionInputIsMaskedUnsavedAndClearedOnCancel", "subscriptionUrlAndNodesAreEncryptedWithDigitIdentifier"},
     "app.autopilot.android.NativeCoreConfigTest": {"emptyProductionBaselineIsAcceptedByActualAndroidCore"},
     "app.autopilot.android.UpdateDownloadRuntimeTest": {
         "concurrentRangesPublishOnlyCompleteVerifiedBytes",

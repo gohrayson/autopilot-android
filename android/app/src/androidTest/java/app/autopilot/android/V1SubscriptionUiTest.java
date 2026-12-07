@@ -27,6 +27,35 @@ import static org.junit.Assert.*;
 /** Isolated account-free UI/storage probe. No provider requests or VPN changes. */
 @RunWith(AndroidJUnit4.class)
 public final class V1SubscriptionUiTest {
+    @Test(timeout=60000) public void sharedProviderPasswordsAreMaskedAndCancelDoesNotSignIn() throws Exception {
+        Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation(); Context context = instrumentation.getTargetContext();
+        AutopilotApp app = (AutopilotApp) context.getApplicationContext(); assertNull("Use isolated emulator", app.engine); assertTrue("Use account-free emulator", app.providers.nodes().isEmpty());
+        boolean automatic = app.updates.automaticChecks(), wifi = app.updates.wifiDownloads(), install = app.updates.automaticInstalls(); MainActivity activity = null;
+        try {
+            app.updates.preferences(false, wifi, false);
+            activity = (MainActivity) instrumentation.startActivitySync(new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); instrumentation.waitForIdleSync();
+            MainActivity current = activity; Method open = MainActivity.class.getDeclaredMethod("loginDialog", String.class, String.class); open.setAccessible(true);
+            for (String provider : List.of("onevpn", "octohide")) {
+                String before = app.providers.status(provider).toString();
+                instrumentation.runOnMainSync(() -> { try { open.invoke(current, provider, provider.equals("onevpn") ? "OneVPN" : "Octohide"); } catch (Exception error) { throw new AssertionError(error); } }); instrumentation.waitForIdleSync();
+                AtomicReference<EditText> password = new AtomicReference<>(), email = new AtomicReference<>(); AtomicReference<View> window = new AtomicReference<>();
+                instrumentation.runOnMainSync(() -> { for (View root : WindowInspector.getGlobalWindowViews()) for (EditText edit : edits(root)) {
+                    if ("Password".contentEquals(edit.getHint())) { password.set(edit); window.set(root); }
+                    if ("Email".contentEquals(edit.getHint())) email.set(edit);
+                } });
+                EditText secret = password.get(); assertNotNull("Shared provider password editor exists", secret); assertNotNull(email.get()); assertFalse(secret.isSaveEnabled());
+                assertEquals(InputType.TYPE_TEXT_VARIATION_PASSWORD, secret.getInputType() & InputType.TYPE_MASK_VARIATION); assertTrue("Shared login must preserve password masking", secret.getTransformationMethod() instanceof PasswordTransformationMethod);
+                instrumentation.runOnMainSync(() -> { email.get().setText("fixture@example.invalid"); secret.setText("synthetic-shared-password"); }); instrumentation.waitForIdleSync();
+                assertFalse("Rendered password is masked", "synthetic-shared-password".contentEquals(secret.getTransformationMethod().getTransformation(secret.getText(), secret)));
+                instrumentation.runOnMainSync(() -> window.get().findViewById(android.R.id.button2).performClick()); instrumentation.waitForIdleSync();
+                assertEquals("Cancelled password is cleared", "", secret.getText().toString()); assertEquals(before, app.providers.status(provider).toString()); assertEquals("", app.providerBusy); assertTrue(app.providers.nodes().isEmpty()); assertNull(app.engine);
+            }
+            System.out.println("SHARED_PROVIDER_PASSWORD_UI_PASS providers=onevpn,octohide masked=true cancelCleared=true accountStateUnchanged=true noProviderRequests=true");
+        } finally {
+            if (activity != null) { MainActivity close = activity; instrumentation.runOnMainSync(close::finish); instrumentation.waitForIdleSync(); }
+            app.updates.preferences(automatic, wifi, install);
+        }
+    }
     @Test(timeout=60000) public void subscriptionInputIsMaskedUnsavedAndClearedOnCancel() throws Exception {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation(); Context context = instrumentation.getTargetContext();
         AutopilotApp app = (AutopilotApp) context.getApplicationContext(); assertNull("Use isolated emulator", app.engine); assertTrue("Use account-free emulator", app.providers.nodes().isEmpty());

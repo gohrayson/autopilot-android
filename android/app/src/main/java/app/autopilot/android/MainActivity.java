@@ -268,7 +268,8 @@ public final class MainActivity extends Activity {
     }
     private void v1Dialog(){
         LinearLayout form=column();form.setPadding(dp(22),dp(8),dp(22),0);
-        EditText url=new EditText(this);url.setHint("V1VPN HTTPS subscription URL");url.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);url.setSingleLine(true);url.setSaveEnabled(false);url.setSaveFromParentEnabled(false);url.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);form.addView(url);
+        // setSingleLine changes the transformation; apply password masking last.
+        EditText url=new EditText(this);url.setHint("V1VPN HTTPS subscription URL");url.setSingleLine(true);url.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);url.setSaveEnabled(false);url.setSaveFromParentEnabled(false);url.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);form.addView(url);
         addText(form,"Copy your subscription URL from the V1VPN dashboard. It is a secret and is stored only in encrypted device storage.",12,MUTED);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("V1VPN subscription").setView(form).setPositiveButton("Save and refresh",null).setNegativeButton("Cancel",(d,w)->url.setText("")).create();
         dialog.setOnDismissListener(d->url.setText(""));
@@ -288,7 +289,8 @@ public final class MainActivity extends Activity {
     private void loginDialog(String provider,String title){
         LinearLayout form=column();form.setPadding(dp(22),dp(8),dp(22),0);
         EditText email=new EditText(this);email.setHint("Email");email.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);email.setSingleLine(true);form.addView(email);
-        EditText password=new EditText(this);password.setHint("Password");password.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);password.setSingleLine(true);password.setSaveEnabled(false);form.addView(password);
+        // Keep the same masking order as the subscription secret field.
+        EditText password=new EditText(this);password.setHint("Password");password.setSingleLine(true);password.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);password.setSaveEnabled(false);form.addView(password);
         addText(form,"Your password is sent directly to "+title+" over HTTPS and is not saved.",12,MUTED);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle(title+" account").setView(form).setPositiveButton("Sign in",null).setNegativeButton("Cancel",(d,w)->password.setText("")).create();
         dialog.setOnShowListener(v->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button->{
