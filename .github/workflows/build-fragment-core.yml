@@ -38,7 +38,10 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: '1.27'
-          cache: false
+          cache: true
+          cache-dependency-path: |
+            .native-build/mihomo/go.sum
+            .native-build/android-wrapper/src/main/jni/core/go.sum
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -69,6 +72,14 @@ jobs:
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/.native-build/mihomo"
+          # Retry only dependency acquisition. The first run hit an upstream
+          # HTTP/2 INTERNAL_ERROR; checksums and TLS verification stay enforced.
+          downloaded=false
+          for attempt in 1 2 3; do
+            if GODEBUG=http2client=0 go mod download; then downloaded=true; break; fi
+            sleep 2
+          done
+          test "$downloaded" = true
           go test -race -count=1 -tags with_gvisor -json ./component/autopilotfragment | tee "$GITHUB_WORKSPACE/native-results/go-fragment-tests.jsonl"
           go test -race -count=1 -tags with_gvisor -run '^TestAutopilot' -json ./adapter/outbound | tee "$GITHUB_WORKSPACE/native-results/go-adapter-tests.jsonl"
           python3 - "$GITHUB_WORKSPACE/native-results" <<'PY'
