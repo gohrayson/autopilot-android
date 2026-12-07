@@ -14,6 +14,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -732,7 +733,8 @@ public final class ProviderRepository {
 
     private static JSONObject safeSkipReasons(JSONObject raw) {
         JSONObject result = new JSONObject(); if (raw == null) return result;
-        for (String key : raw.keySet()) {
+        for (Iterator<String> keys = raw.keys(); keys.hasNext();) {
+            String key = keys.next();
             Object value = raw.opt(key);
             if (V1Subscription.SKIP_REASONS.contains(key) && value instanceof Number && ((Number) value).doubleValue() == ((Number) value).intValue() && ((Number) value).intValue() >= 0 && ((Number) value).intValue() <= 2000)
                 put(result, key, ((Number) value).intValue());
