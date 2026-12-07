@@ -72,6 +72,63 @@ patched upstream checkout through a local `replace`; bridge ABI and Kotlin/JNI
 signatures remain unchanged. Build orchestration and artifact signing are owned
 by the main pipeline, outside this overlay.
 
+## Android AAR composition
+
+The custom AAR contains newly compiled Go `libclash.so` for `arm64-v8a`,
+`armeabi-v7a` and `x86_64`. It reuses `classes.jar`, the three
+`libmihomo-jni.so` bridges and every other member from the exact upstream
+`v0.3.11` AAR. Kotlin classes and the C/JNI bridge are **not rebuilt** by this
+composition step. The fragmentation change affects the Go core; it does not
+change the wrapper's JNI methods or its Go export contract. The hosted build
+must still check the compiled core's required exports, and the Android runtime
+workflow must still exercise the actual JNI, configuration, UI and TUN paths.
+Byte identity of the reused bridge establishes its origin; runtime probes
+establish that the newly composed package works with it.
+
+`mihomo-patch.json` records the runtime base pin at `wrapper.baseAar`:
+
+- URL: <https://github.com/oviron/libmihomo-android/releases/download/v0.3.11/libmihomo-android-v0.3.11.aar>
+- SHA-256: `01bc41748840c8200bbaf08c044ba8704e35303a3179b75a3cce8517c8944251`
+- Size: `46903079` bytes.
+
+After building and checking the patched Go cores, compose the AAR with:
+
+```sh
+python3 android/native/package-aar.py /path/to/verified-base.aar \
+  /path/to/android-wrapper/src/main/jniLibs /path/to/custom.aar \
+  > /path/to/aar-composition-receipt.json
+```
+
+The script authenticates the base's raw size and SHA-256 before opening its ZIP
+directory. It requires the exact base entry inventory and exactly the three
+expected native input files. Each replacement must be a regular, bounded-size,
+little-endian shared ELF with the matching ARM, AArch64 or AMD64 class/machine.
+It streams members into sorted ZIP order with a fixed 1980 timestamp, normalized
+permissions and DEFLATE level 9. Identical inputs produce identical bytes with
+the same Python/zlib encoder. It verifies every resulting member against the
+verified base or the compiled replacement hash, rechecks the base pin, and then
+atomically promotes the temporary file. Failures retain any previous output and
+remove the temporary file. Output cannot overwrite the input AAR or live inside
+the native input tree.
+
+The JSON receipt includes the base pin, hashes and sizes of every unchanged and
+replaced member, explicit classes/bridge confirmations, and the final AAR hash
+and size. The corresponding-source distribution retains the complete pinned
+Android wrapper and patched Mihomo trees. Reusing verified bridge bytes does
+not remove the obligation to distribute their corresponding source.
+
+Dependency-free packaging tests never load native code:
+
+```sh
+python3 -B -m unittest discover -s android/native -p test_package_aar.py -v
+```
+
+The real-base positive test uses the local pinned upstream AAR and synthetic ELF
+replacement fixtures; it verifies composition and member integrity, not native
+execution. Set `AUTOPILOT_PINNED_BASE_AAR` if the base is elsewhere. Without an
+available base, that positive case is explicitly skipped. Actual newly compiled
+core/bridge interoperability remains a hosted Android runtime requirement.
+
 Source provenance and license notices are in `PROVENANCE.md`,
 `source-provenance.json`, and `COPYING`. Validation is pending hosted execution;
 the presence of tests is not a passing result.

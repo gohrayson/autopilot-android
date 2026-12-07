@@ -34,3 +34,28 @@ Reviewed sources:
 `COPYING` contains the GPLv3 license text from the pinned Mihomo source. Keep
 license/source notices with distributed custom native artifacts and identify their
 custom version as `autopilot-fragment`, not an unmodified upstream release.
+
+## Composed Android binary provenance
+
+The custom Android AAR is composed by `package-aar.py`. Only
+`jni/{arm64-v8a,armeabi-v7a,x86_64}/libclash.so` comes from the newly compiled,
+patched Go core. `classes.jar`, all three `libmihomo-jni.so` bridge libraries and
+every other archive member are retained byte for byte from the reviewed
+upstream `libmihomo-android-v0.3.11.aar`. This step does not rebuild the Kotlin
+classes or the C/JNI bridge.
+
+The independently verified base AAR is pinned in
+`mihomo-patch.json:wrapper.baseAar` to upstream release URL
+<https://github.com/oviron/libmihomo-android/releases/download/v0.3.11/libmihomo-android-v0.3.11.aar>,
+SHA-256 `01bc41748840c8200bbaf08c044ba8704e35303a3179b75a3cce8517c8944251`,
+size `46903079` bytes. The packager requires that exact reviewed pin before
+trusting ZIP entries, and its composition receipt proves the unchanged members
+and records all replacement and final artifact hashes.
+
+The fragmentation overlay leaves the pinned wrapper's JNI interface and Go
+export contract unchanged, allowing the verified bridge to be reused. Hosted
+export checks and actual Android JNI/TUN/UI probes remain required; composition
+integrity alone is not an interoperability result. TLS and certificate
+verification behavior are unchanged. The complete pinned Android wrapper and
+patched Mihomo source trees remain in the corresponding-source archive for the
+distributed binary, including the source for the retained bridge and classes.

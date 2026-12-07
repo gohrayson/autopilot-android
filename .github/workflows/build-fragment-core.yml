@@ -37,7 +37,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.27'
+          go-version: '1.27.4'
           cache: true
           cache-dependency-path: |
             .native-build/mihomo/go.sum
@@ -51,7 +51,6 @@ jobs:
           cmdline-tools-version: '12266719'
           packages: platform-tools
           log-accepted-android-sdk-licenses: false
-      - uses: gradle/actions/setup-gradle@v5
       - name: Locate source and apply pinned patch
         shell: bash
         run: |
@@ -105,7 +104,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sdkmanager "ndk;$NDK_VERSION" 'platforms;android-36' 'build-tools;36.0.0' 'cmake;3.22.1' > native-results/sdk-install.txt 2>&1
+          sdkmanager "ndk;$NDK_VERSION" > native-results/sdk-install.txt 2>&1
       - name: Build the same patched source into all Android ABIs
         shell: bash
         run: |
@@ -119,9 +118,22 @@ jobs:
           export GO_LDFLAGS='-w -s -buildid= -X github.com/metacubex/mihomo/constant.Version=v1.19.32-autopilot-fragment.1 -X github.com/metacubex/mihomo/constant.BuildTime=2026-12-07T00:00:00Z'
           bash ./build-native.sh 2>&1 | tee "$GITHUB_WORKSPACE/native-results/android-native-build.txt"
           bash ./scripts/check-jni-exports.sh | tee "$GITHUB_WORKSPACE/native-results/jni-exports.txt"
-          chmod +x gradlew
-          ./gradlew :assembleRelease --no-daemon --max-workers=2 --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/native-results/android-aar-build.txt"
-          cp build/outputs/aar/libmihomo-android-release.aar "$GITHUB_WORKSPACE/native-results/artifacts/libmihomo-android-v0.3.11-autopilot-fragment.1.aar"
+          # Bridge ABI3, Kotlin classes and C++ JNI shim are unchanged. Keep
+          # their exact reviewed bytes; replace only the newly compiled Go SOs.
+          base="$GITHUB_WORKSPACE/.native-build/base.aar"
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 --connect-timeout 30 --max-time 600 \
+            'https://github.com/oviron/libmihomo-android/releases/download/v0.3.11/libmihomo-android-v0.3.11.aar' --output "$base"
+          printf '%s  %s\n' '01bc41748840c8200bbaf08c044ba8704e35303a3179b75a3cce8517c8944251' "$base" | sha256sum --check
+          AUTOPILOT_PINNED_BASE_AAR="$base" python3 "$AUTOPILOT_NATIVE_DIR/test_package_aar.py" 2>&1 \
+            | tee "$GITHUB_WORKSPACE/native-results/aar-packager-tests.txt"
+          jni="$GITHUB_WORKSPACE/.native-build/compiled-jni"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            mkdir -p "$jni/$abi"
+            cp "$wrapper/src/main/jniLibs/$abi/libclash.so" "$jni/$abi/libclash.so"
+          done
+          python3 "$AUTOPILOT_NATIVE_DIR/package-aar.py" "$base" "$jni" \
+            "$GITHUB_WORKSPACE/native-results/artifacts/libmihomo-android-v0.3.11-autopilot-fragment.1.aar" \
+            | tee "$GITHUB_WORKSPACE/native-results/android-aar-build.txt"
       - name: Preserve complete corresponding source and artifact hashes
         shell: bash
         run: |

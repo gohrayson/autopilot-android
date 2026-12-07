@@ -1,6 +1,15 @@
 {
   "schemaVersion": 1,
   "version": "v1.19.32-autopilot-fragment.1",
+  "wrapper": {
+    "commit": "5acd6a9ebf7946e18c8f0feaf8302fedf4ebb17d",
+    "baseAar": {
+      "url": "https://github.com/oviron/libmihomo-android/releases/download/v0.3.11/libmihomo-android-v0.3.11.aar",
+      "sha256": "01bc41748840c8200bbaf08c044ba8704e35303a3179b75a3cce8517c8944251",
+      "sizeBytes": 46903079
+    }
+  },
+  "capabilities": ["tcp-write-fragment-v1"],
   "upstream": {
     "repository": "https://github.com/MetaCubeX/mihomo",
     "tag": "v1.19.32",
