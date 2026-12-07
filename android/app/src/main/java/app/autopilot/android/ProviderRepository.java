@@ -154,8 +154,8 @@ public final class ProviderRepository {
         state.phase = "signing-in"; state.error = null; state.code = null; publish();
         try {
             if (state == one) {
-                JSONObject body = object("email", email.trim(), "password", password, "appId", "windows_app");
-                // windows_app is the recovered, verified client contract; an Android app ID is not invented.
+                // Supplied Android 1.5.4 AuthService binds android_app into the actual login POST.
+                JSONObject body = object("email", email.trim(), "password", password, "appId", OneVpnIdentity.LOGIN_APP_ID);
                 JSONObject session = oneSession(http.one("/api/auth/login", body, null, "login-request"));
                 state.pendingSession = session;
                 state.phase = "subscription-pending";

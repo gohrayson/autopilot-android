@@ -14,3 +14,12 @@
 The regional database is bundled unchanged. Its immutable source URL, size and SHA-256 are in `app/src/main/assets/geoip-manifest.json`; its full license is `app/src/main/assets/geoip-LICENSE.txt`. The same bytes are bundled with Windows. The upstream project and generation instructions are at https://github.com/MetaCubeX/meta-rules-dat.
 
 The native bridge's own source includes its upstream Go dependency manifest and build scripts. The pinned source tag and binary checksum are part of this build's dependency contract. Account API credentials and Android signing material are never part of the source distribution.
+
+Autopilot's custom native version is `v1.19.32-autopilot-fragment.1`. The AAR
+reuses the exact hash-pinned upstream bridge classes, JNI shims and resources,
+and replaces the Go core libraries with the compiled TCP fragmentation overlay.
+The full patched Mihomo and wrapper sources accompany the app in
+`native/autopilot-fragment.1-corresponding-source.tar.gz`; the overlay, build
+instructions, unchanged-bridge provenance and artifact hashes are under
+`native/`. This notice distinguishes upstream versions from the composed custom
+binary rather than describing that binary as an unchanged upstream AAR.

@@ -2,13 +2,22 @@
 
 Native Android client for Autopilot. Requires Android 8.0 or later; includes ARM64, ARMv7 and x86_64. Windows and Android share the same runtime product contract and release number from 0.4.0.
 
-The 0.5.8 development change adds V1VPN subscription import alongside OneVPN.
+Version 0.5.8 adds V1VPN subscription import alongside OneVPN.
 Paste the private HTTPS subscription URL from the V1VPN dashboard; Octohide
 continues to use its own account. URLs and cached nodes are encrypted with
-Android Keystore. The new native fragmentation implementation and its build
-evidence are described under [native](native/README.md); development source is
-not a published, verified release. Existing desktop dashboard, graph, route
+Android Keystore. The native fragmentation implementation, exact binary pins
+and corresponding source are described under [native](native/README.md).
+Existing desktop dashboard, graph, route
 inspector and protection controls still need Android counterparts.
+
+OneVPN's descriptive request identity is checked against the supplied official
+Android 1.5.4 APK, independently of the Windows client. Its Android application
+identifier and version/build are retained in a pinned compatibility profile;
+the identified OS release and manufacturer/model fields come from the device.
+Only those metadata inputs are needed. Matching request fields does not establish
+provider permission or immunity from account suspension. No external
+subscription-conversion service receives account access or subscription links.
+Version 0.5.8 also corrects Android's password/subscription input masking order.
 
 Version 0.4.0 unifies health freshness/scoring, failure confirmation, replacement checks, cooldowns and explicit re-test behavior with Windows. It adds Pause Auto, editable required services and selection settings, global mode, direct/proxy website lists, app bypass/include-only, provider subscription/refresh details, imported-source removal, an Events viewer, shared diagnostics and portable preferences. Preferences transfer behavior only, without accounts or OS application lists. Both versions bundle the same pinned regional database.
 

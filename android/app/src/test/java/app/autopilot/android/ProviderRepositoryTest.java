@@ -77,7 +77,7 @@ public class ProviderRepositoryTest {
             oneCalls++;
             try {
                 if (path.endsWith("/login")) {
-                    oneLogins++; assertEquals("windows_app", body.getString("appId")); assertFalse(body.getString("password").isEmpty());
+                    oneLogins++; assertEquals("android_app", body.getString("appId")); assertEquals(3, body.length()); assertFalse(body.getString("password").isEmpty());
                     return ProviderRepository.object("accessToken", "access-" + oneLogins, "refreshToken", "refresh-" + oneLogins, "deviceId", "fixture-device", "expiresIn", rotateImmediately ? 1 : 900);
                 }
                 if (path.endsWith("/refresh")) {

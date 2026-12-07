@@ -62,6 +62,7 @@ public class ProviderHttp {
     private final ConnectionFactory connections;
     private final LongSupplier nanoTime;
     private final long oneTimeoutMs;
+    private final OneVpnIdentity oneIdentity;
     private final AtomicLong cancellation = new AtomicLong();
     private final Set<Budget> active = ConcurrentHashMap.newKeySet();
     private volatile int preferredOneOrigin;
@@ -70,8 +71,11 @@ public class ProviderHttp {
 
     public ProviderHttp() { this(url -> (HttpURLConnection) url.openConnection(), System::nanoTime, 20000); }
     ProviderHttp(ConnectionFactory connections, LongSupplier nanoTime, long oneTimeoutMs) {
-        if (connections == null || nanoTime == null || oneTimeoutMs < 1 || oneTimeoutMs > 20000) throw new IllegalArgumentException();
-        this.connections = connections; this.nanoTime = nanoTime; this.oneTimeoutMs = oneTimeoutMs;
+        this(connections, nanoTime, oneTimeoutMs, new OneVpnIdentity());
+    }
+    ProviderHttp(ConnectionFactory connections, LongSupplier nanoTime, long oneTimeoutMs, OneVpnIdentity oneIdentity) {
+        if (connections == null || nanoTime == null || oneIdentity == null || oneTimeoutMs < 1 || oneTimeoutMs > 20000) throw new IllegalArgumentException();
+        this.connections = connections; this.nanoTime = nanoTime; this.oneTimeoutMs = oneTimeoutMs; this.oneIdentity = oneIdentity;
     }
     static List<String> oneOrigins() { return ONE_ORIGINS; }
     static List<String> oneOriginIds() { return ONE_ORIGIN_IDS; }
@@ -179,16 +183,26 @@ public class ProviderHttp {
             connection.setReadTimeout(Math.min(20000, budget.remaining(stage)));
             connection.setRequestMethod(body == null ? "GET" : "POST");
             connection.setRequestProperty("Accept", "application/json");
-            connection.setRequestProperty("User-Agent", "Autopilot/" + (provider.equals("onevpn") ? "OneVPN" : "Octohide"));
+            if (!provider.equals("onevpn")) connection.setRequestProperty("User-Agent", "Autopilot/Octohide");
             if (token != null) {
                 if (token.isEmpty() || token.length() > 8192 || token.chars().anyMatch(value -> value <= 0x20 || value == 0x7f)) throw new ProviderException("AUTH_REQUIRED", stage);
                 connection.setRequestProperty("Authorization", "Bearer " + token);
+            }
+            if (provider.equals("onevpn")) {
+                boolean allowed = false;
+                if (origin >= 0 && origin < ONE_ORIGINS.size())
+                    for (String path : ONE_PATHS) if (url.equals(ONE_ORIGINS.get(origin) + path)) allowed = true;
+                if (!allowed) throw new ProviderException("INVALID_INPUT", stage);
+                Map<String, String> identity = oneIdentity.headers();
+                budget.check(stage); // Initialization/cancellation must never allow a late connect.
+                for (Map.Entry<String, String> header : identity.entrySet()) connection.setRequestProperty(header.getKey(), header.getValue());
             }
             byte[] bytes = body == null ? null : body.getBytes(StandardCharsets.UTF_8);
             if (bytes != null) {
                 connection.setDoOutput(true); connection.setRequestProperty("Content-Type", contentType);
                 connection.setFixedLengthStreamingMode(bytes.length);
             }
+            budget.check(stage);
             connection.connect(); connecting = false; budget.check(stage);
             if (bytes != null) {
                 bodyStarted = true;

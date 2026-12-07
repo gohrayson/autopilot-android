@@ -46,7 +46,8 @@ normal dial/handshake; later writes still honor Close and write deadlines.
 The wrapper exposes only `net.Conn`, with no unwrap, raw-socket, ReaderFrom,
 WriterTo, or syscall fast paths that could bypass Write.
 
-Hosted verification commands (not run locally while builds are paused):
+Hosted verification commands (native compilation and Android emulator execution
+run on disposable hosted runners, not the user's active PC):
 
 ```sh
 # Dependency-free package tests, from this directory.
@@ -65,6 +66,15 @@ The upstream adapter fixture exercises `adapter.ParseProxy` → VLESS constructo
 calls and returns EOF, proving the option is active without contacting any host.
 The standalone tests also use a loopback TCP peer to verify exact stream bytes.
 They assert byte preservation and Write boundaries, never network packet shapes.
+
+The shared native build completed in [run 47842805128](https://github.com/gohrayson/autopilot-android/actions/runs/47842805128).
+The canonical `artifact-manifest.json` records the verified Windows binary,
+composed Android AAR and complete corresponding-source archive. The hosted
+Android JNI/UI/separate-UID tunnel baseline passed in
+[run 47851463197](https://github.com/gohrayson/autopilot-android/actions/runs/47851463197).
+That baseline used synthetic account and network fixtures; it is not a claim
+that every paid provider route or physical phone has been verified. App-level
+identity changes require their own final build and runtime receipts.
 
 The Android wrapper remains pinned independently to libmihomo-android
 `5acd6a9ebf7946e18c8f0feaf8302fedf4ebb17d` (`v0.3.11`). Its Go module can use the

@@ -4,6 +4,9 @@ import org.json.JSONObject;
 import org.junit.Test;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLHandshakeException;
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
@@ -53,12 +56,14 @@ public final class ProviderHttpFailoverTest {
         final AtomicLong time = new AtomicLong(1000000000L);
         ProviderHttp http;
         Fixture() { this(20000); }
-        Fixture(long timeoutMs) {
+        Fixture(long timeoutMs) { this(timeoutMs, new OneVpnIdentity()); }
+        Fixture(OneVpnIdentity identity) { this(20000, identity); }
+        Fixture(long timeoutMs, OneVpnIdentity identity) {
             http = new ProviderHttp(url -> {
                 urls.add(url); Connection connection = new Connection(url); opened.add(connection);
                 if (!steps.isEmpty()) steps.remove().accept(connection);
                 return connection;
-            }, time::get, timeoutMs);
+            }, time::get, timeoutMs, identity);
         }
         void step(java.util.function.Consumer<Connection> action) { steps.add(action); }
         JSONObject get() throws ProviderException { return http.one(PATH, null, "synthetic-access", "account"); }
@@ -67,6 +72,103 @@ public final class ProviderHttpFailoverTest {
     private static ProviderException failure(String code, Job job) throws Exception {
         try { job.run(); fail("Expected " + code); return null; }
         catch (ProviderException error) { assertEquals(code, error.code); return error; }
+    }
+    private static OneVpnIdentity identity() {
+        return new OneVpnIdentity(() -> new OneVpnIdentity.DeviceFields("16", "FixtureMaker", "Fixture Model"));
+    }
+    private static void identityHeaders(Connection connection) {
+        for (Map.Entry<String, String> header : OneVpnIdentityTest.expected().entrySet())
+            assertEquals(header.getKey(), header.getValue(), connection.getRequestProperty(header.getKey()));
+        assertEquals("application/json", connection.getRequestProperty("Accept"));
+    }
+    private static JSONObject encryptedFixture() throws Exception {
+        byte[] iv = new byte[16]; Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec("x9Kp2mNv7QwTr4Yb8FjHs6DcAeLg0UiZ".getBytes(StandardCharsets.UTF_8), "AES"), new IvParameterSpec(iv));
+        String yaml = "proxies:\n  - name: Japan identity fixture\n    type: vless\n    server: fixture.invalid\n    port: 443\n    uuid: 12345678-1234-4234-9234-123456789abc\n";
+        return new JSONObject().put("iv", Base64.getEncoder().encodeToString(iv)).put("data", Base64.getEncoder().encodeToString(cipher.doFinal(yaml.getBytes(StandardCharsets.UTF_8))));
+    }
+    @Test public void exactAndroidIdentityReachesAllAllowedPathsAndEveryFailoverOrigin() throws Exception {
+        for (String path : Arrays.asList("/api/auth/login", "/api/auth/refresh", "/api/user/client-info", "/api/user/subscription/encrypted")) {
+            for (int failures = 0; failures < ProviderHttp.oneOrigins().size(); failures++) {
+                AtomicInteger reads = new AtomicInteger();
+                Fixture f = new Fixture(new OneVpnIdentity(() -> { reads.incrementAndGet(); return new OneVpnIdentity.DeviceFields("16", "FixtureMaker", "Fixture Model"); }));
+                for (int i = 0; i < failures; i++) f.step(c -> c.connectFailure = new ConnectException("fixture before send"));
+                JSONObject body = path.endsWith("/login") ? new JSONObject().put("email", "fixture@example.invalid").put("password", "synthetic-password").put("appId", "android_app")
+                        : path.endsWith("/refresh") ? new JSONObject().put("refreshToken", "synthetic-refresh") : null;
+                f.http.one(path, body, body == null ? "synthetic-access" : null, "identity-fixture");
+                assertEquals(failures + 1, f.opened.size()); assertEquals(1, reads.get());
+                for (int i = 0; i < f.opened.size(); i++) {
+                    Connection connection = f.opened.get(i); identityHeaders(connection);
+                    assertEquals(ProviderHttp.oneOrigins().get(i) + path, connection.getURL().toString());
+                    assertEquals(body == null ? "GET" : "POST", connection.getRequestMethod());
+                    assertEquals(body == null ? "Bearer synthetic-access" : null, connection.getRequestProperty("Authorization"));
+                    Set<String> expectedHeaders = new HashSet<>(OneVpnIdentityTest.expected().keySet()); expectedHeaders.add("Accept");
+                    expectedHeaders.add(body == null ? "Authorization" : "Content-Type");
+                    assertEquals(expectedHeaders, connection.getRequestProperties().keySet());
+                    assertFalse(connection.getInstanceFollowRedirects());
+                    assertSame(HttpsURLConnection.getDefaultSSLSocketFactory(), connection.getSSLSocketFactory());
+                    assertSame(HttpsURLConnection.getDefaultHostnameVerifier(), connection.getHostnameVerifier());
+                    if (body != null) assertEquals("application/json", connection.getRequestProperty("Content-Type"));
+                    assertEquals(i < failures || body == null ? "" : body.toString(), connection.posted.toString("UTF-8"));
+                }
+            }
+        }
+    }
+    @Test public void repositoryLoginRotationAndAuthenticatedGetsKeepIdentityAndExactAndroidAppId() throws Exception {
+        Fixture f = new Fixture(identity()); ProviderRepositoryTest.Time clock = new ProviderRepositoryTest.Time();
+        ProviderRepositoryTest.MemoryStore store = new ProviderRepositoryTest.MemoryStore();
+        ProviderRepository repository = new ProviderRepository(store, f.http, clock, clock::advance);
+        String login = new JSONObject().put("accessToken", "first-access").put("refreshToken", "first-refresh").put("deviceId", "fixture-device").put("expiresIn", 900).toString();
+        String rotated = new JSONObject().put("accessToken", "rotated-access").put("refreshToken", "rotated-refresh").put("deviceId", "fixture-device").put("expiresIn", 900).toString();
+        String account = new JSONObject().put("status", "success").put("user", new JSONObject().put("email", "fixture@example.invalid").put("isBanned", false).put("expireTime", clock.now + 86400000)).toString();
+        String catalog = encryptedFixture().toString();
+        for (String response : Arrays.asList(login, account, catalog, rotated, account, catalog)) f.step(c -> c.bytes = response.getBytes(StandardCharsets.UTF_8));
+        repository.login("onevpn", "fixture@example.invalid", "synthetic-password", List.of());
+        clock.advance(900000); repository.refresh("onevpn", List.of());
+        assertEquals(6, f.opened.size()); assertEquals(1, repository.nodes().size()); assertTrue(repository.status("onevpn").getBoolean("connected"));
+        JSONObject posted = new JSONObject(f.opened.get(0).posted.toString("UTF-8"));
+        assertEquals(3, posted.length()); assertEquals("android_app", posted.getString("appId"));
+        assertEquals("fixture@example.invalid", posted.getString("email")); assertEquals("synthetic-password", posted.getString("password"));
+        assertEquals("{\"refreshToken\":\"first-refresh\"}", f.opened.get(3).posted.toString("UTF-8"));
+        for (int i = 0; i < f.opened.size(); i++) {
+            Connection connection = f.opened.get(i); identityHeaders(connection);
+            assertEquals(i == 0 || i == 3 ? "POST" : "GET", connection.getRequestMethod());
+            assertEquals(i == 0 || i == 3 ? null : "Bearer " + (i < 3 ? "first-access" : "rotated-access"), connection.getRequestProperty("Authorization"));
+        }
+        assertEquals("rotated-refresh", store.saved.get("onevpn").getJSONObject("session").getString("refreshToken"));
+    }
+    @Test public void octohideV1AndInvalidRequestsDoNotReadOrReceiveOneVpnIdentity() throws Exception {
+        AtomicInteger reads = new AtomicInteger();
+        Fixture f = new Fixture(new OneVpnIdentity(() -> { reads.incrementAndGet(); throw new AssertionError("Other providers must not collect OneVPN metadata"); }));
+        f.http.octo(Map.of("action", "init"), "account"); f.http.v1Subscription(V1ProviderRepositoryTest.URL);
+        assertEquals("Autopilot/Octohide", f.opened.get(0).getRequestProperty("User-Agent"));
+        assertEquals("Autopilot/V1VPN", f.opened.get(1).getRequestProperty("User-Agent"));
+        for (Connection connection : f.opened) for (String header : OneVpnIdentity.HEADER_NAMES)
+            if (!header.equals("User-Agent")) assertNull(connection.getRequestProperty(header));
+        failure("INVALID_INPUT", () -> f.http.one("/untrusted", null, null, "account"));
+        failure("AUTH_REQUIRED", () -> f.http.one(PATH, null, "invalid token", "account"));
+        assertEquals(0, reads.get()); assertEquals(0, f.opened.get(2).connects);
+    }
+    @Test public void identityFailureUsesWholeUnknownFallbackWithoutChangingAuthenticationOrRetry() throws Exception {
+        AtomicInteger reads = new AtomicInteger();
+        Fixture f = new Fixture(new OneVpnIdentity(() -> { reads.incrementAndGet(); throw new SecurityException("private metadata fixture"); }));
+        f.get(); f.get(); assertEquals(1, reads.get()); assertEquals(2, f.opened.size());
+        for (Connection connection : f.opened) {
+            for (String header : OneVpnIdentity.HEADER_NAMES)
+                assertEquals(header.equals("User-Agent") ? "OneVPN/unknown (unknown unknown)" : "unknown", connection.getRequestProperty(header));
+            assertEquals("Bearer synthetic-access", connection.getRequestProperty("Authorization"));
+        }
+    }
+    @Test public void cancellationAndDeadlineDuringFirstIdentityReadPreventLateConnections() throws Exception {
+        AtomicReference<ProviderHttp> owner = new AtomicReference<>();
+        Fixture cancelled = new Fixture(new OneVpnIdentity(() -> { owner.get().abort(); return new OneVpnIdentity.DeviceFields("16", "FixtureMaker", "Fixture Model"); }));
+        owner.set(cancelled.http); failure("ABORTED", cancelled::get);
+        assertEquals(1, cancelled.opened.size()); assertEquals(0, cancelled.opened.get(0).connects);
+        cancelled.get(); assertEquals(1, cancelled.opened.get(1).connects);
+        AtomicReference<Fixture> deadlineOwner = new AtomicReference<>();
+        Fixture timedOut = new Fixture(new OneVpnIdentity(() -> { deadlineOwner.get().time.addAndGet(TimeUnit.SECONDS.toNanos(21)); return new OneVpnIdentity.DeviceFields("16", "FixtureMaker", "Fixture Model"); }));
+        deadlineOwner.set(timedOut); failure("TIMEOUT", timedOut::get);
+        assertEquals(1, timedOut.opened.size()); assertEquals(0, timedOut.opened.get(0).connects);
     }
     @Test public void runtimeCatalogIsFixedHttpsAndImmutable() {
         assertEquals(Arrays.asList("https://api.101proxy.top", "https://api.101vi.com", "https://api.101p.win"), ProviderHttp.oneOrigins());
@@ -106,7 +208,7 @@ public final class ProviderHttpFailoverTest {
     }
     @Test public void unsentLoginMovesHostsAndRetainsExactJsonForm() throws Exception {
         Fixture f = new Fixture(); f.step(c -> c.connectFailure = new ConnectException("fixture refused before send"));
-        JSONObject login = new JSONObject().put("email", "fixture@example.invalid").put("password", "synthetic-password").put("appId", "windows_app");
+        JSONObject login = new JSONObject().put("email", "fixture@example.invalid").put("password", "synthetic-password").put("appId", "android_app");
         f.http.one("/api/auth/login", login, null, "login-request");
         assertEquals(2, f.opened.size()); assertEquals(0, f.opened.get(0).posted.size());
         assertEquals(login.toString(), f.opened.get(1).posted.toString("UTF-8"));
