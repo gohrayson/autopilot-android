@@ -159,7 +159,9 @@ async function main(project = path.resolve(process.argv[2] || path.join(__dirnam
     await adb('shell', 'run-as', APP, 'sh', '-c', "'mkdir -p shared_prefs && printf %s " + encoded + " | base64 -d > shared_prefs/updates.xml'");
     if ((await adb('shell', 'run-as', APP, 'cat', 'shared_prefs/updates.xml')).trim() !== preferences) throw new Error('Disposable offline updater preferences were not retained.');
     try {
-      const result = await execute('adb', ['-s', serial, 'shell', 'am', 'instrument', '-w', '-e', 'class', CLASS + '#' + METHOD,
+      // Raw output is required for the completion-code receipt below; the default
+      // pretty formatter prints the JUnit summary but omits INSTRUMENTATION_CODE.
+      const result = await execute('adb', ['-s', serial, 'shell', 'am', 'instrument', '-w', '-r', '-e', 'class', CLASS + '#' + METHOD,
         '-e', 'routeInspectorOwned', 'true', APP + '.test/androidx.test.runner.AndroidJUnitRunner'],
       { timeout: 180000, maxBuffer: 4 * 1024 * 1024, windowsHide: true });
       log = result.stdout + result.stderr;
