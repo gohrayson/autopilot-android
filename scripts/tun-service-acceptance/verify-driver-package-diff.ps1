@@ -1,0 +1,28 @@
+# One focused synthetic metadata probe of the actual observer. No files from
+# DriverStore are opened and no signature/WMI/PnP/native/service query runs.
+[CmdletBinding()]
+param([string]$Workspace)
+Set-StrictMode -Version Latest
+$ErrorActionPreference='Stop'
+if([string]::IsNullOrEmpty($Workspace)){$Workspace=[IO.Directory]::GetParent([IO.Directory]::GetParent([IO.Directory]::GetParent($MyInvocation.MyCommand.Path).FullName).FullName).FullName}
+if($PSVersionTable.PSVersion -lt [Version]'7.4'){throw 'CANONICAL_OBSERVER_POWERSHELL74_REQUIRED'}
+$process=[Diagnostics.Process]::GetCurrentProcess();$affinity=$process.ProcessorAffinity
+try{
+  $process.ProcessorAffinity=[IntPtr]3
+  foreach($source in @(@{file='android\tools\windows-whole-device-tun-lab.ps1';names=@('Get-TextSha','Test-OwnedSignedDriver','Get-DriverPackageFingerprint','Test-SignedPackageContinuity')},@{file='scripts\tun-service-acceptance\run.ps1';names=@('Need','Measure-DriverEvidencePredicate','Get-DriverBindingEvidence','Get-DriverPackageDifference','Get-DriverContinuityEvidence','Test-SignedPackageContinuity')})){
+    if($source.file.StartsWith('scripts\')){$script:canonicalSignedPackageContinuity=${function:Test-SignedPackageContinuity}}
+    $tokens=$null;$errors=$null;$ast=[Management.Automation.Language.Parser]::ParseFile([IO.Path]::Combine($Workspace,$source.file),[ref]$tokens,[ref]$errors);if($errors.Count){throw 'DRIVER_PACKAGE_DIFF_SOURCE_PARSE_FAILED'}
+    foreach($name in $source.names){$found=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst]},$true)|Where-Object Name -CEQ $name);if($found.Count -ne 1){throw 'ACTUAL_PACKAGE_DIFF_FUNCTION_MISSING'};. ([scriptblock]::Create($found[0].Extent.Text))}
+  }
+  function FileRecord([string]$name,[string]$hash,[bool]$signed){return [ordered]@{file=$name;sizeBytes=1024L;sha256=$hash;signatureStatus=if($signed){'Valid'}else{$null};signerThumbprint=if($signed){'1'*40}else{$null};signerSubject=if($signed){'CN=Microsoft Windows Hardware Compatibility Publisher'}else{$null}}}
+  $package=[pscustomobject]@{infName='oem13.inf';provider='WireGuard LLC';version='0.14.0.0';originalInfFile='wintun.inf';publishedInfSha256=('b'*64);files=@((FileRecord 'wintun.cat' ('a'*64) $true),(FileRecord 'wintun.inf' ('b'*64) $false),(FileRecord 'wintun.sys' ('c'*64) $true))}
+  $binding=[pscustomobject]@{InstanceId='SWD\Wintun\{11111111-1111-1111-1111-111111111111}';InfName='oem13.inf';Provider='WireGuard LLC';Version='0.14.0.0'};$row=[pscustomobject]@{DeviceID=$binding.InstanceId;IsSigned=$true;DriverProviderName=$binding.Provider;InfName=$binding.InfName;DriverVersion=$binding.Version;Signer='Microsoft Windows Hardware Compatibility Publisher'};$prior=[pscustomobject]@{phase='stop';binding=$binding;signedDriver=$row;package=$package}
+  function CopyPackage {return $package|ConvertTo-Json -Depth 12 -Compress|ConvertFrom-Json}
+  function Observe($current){$receipt=[ordered]@{driverContinuityObservation=$null};$canonical=& $script:canonicalSignedPackageContinuity $binding $current $prior;$wrapped=Test-SignedPackageContinuity $binding $current $prior;Need ($canonical -is [bool] -and $wrapped -is [bool] -and $canonical -eq $wrapped -and -not $wrapped) 'PACKAGE_DIFF_CHANGED_CANONICAL_RESULT';Need ($null -ne $receipt.driverContinuityObservation.packageDifference) 'PACKAGE_DIFF_NOT_RETAINED';$json=$receipt.driverContinuityObservation|ConvertTo-Json -Depth 10 -Compress;Need ([Text.Encoding]::UTF8.GetByteCount($json) -le 16384 -and $json -notmatch 'CN=Microsoft|C:\\|FileRepository|\"signerSubject\"\s*:') 'PACKAGE_DIFF_BOUND_OR_PRIVACY_FAILED';return $receipt.driverContinuityObservation.packageDifference}
+  $same=Get-DriverPackageDifference $package $package;Need ($same.nameSetEqual -and $same.byteTableEqual -and $same.signatureTableEqual -and $same.changedFileCount -eq 0) 'IDENTICAL_PACKAGE_DIFFERS'
+  $added=CopyPackage;$added.files+=FileRecord 'wintun.pnf' ('d'*64) $false;$diff=Observe $added;Need (-not $diff.nameSetEqual -and $diff.currentFileCount -eq 4 -and $diff.expectedFileCount -eq 3 -and $diff.commonFileByteTableEqual -and $diff.commonFileSignatureTableEqual -and $diff.changedFileCount -eq 1 -and $diff.changedFiles[0].file -ceq 'wintun.pnf' -and $diff.changedFiles[0].changeKind -ceq 'added') 'ADDED_FILE_NOT_CLASSIFIED'
+  $bytes=CopyPackage;$bytes.files[2].sha256='e'*64;$diff=Observe $bytes;Need ($diff.nameSetEqual -and -not $diff.byteTableEqual -and $diff.signatureTableEqual -and $diff.changedFiles[0].file -ceq 'wintun.sys' -and 'sha256' -in $diff.changedFiles[0].differentFields) 'CHANGED_BYTES_NOT_CLASSIFIED'
+  $signer=CopyPackage;$signer.files[0].signerThumbprint='2'*40;$signer.files[0].signerSubject+=' OU=Synthetic';$diff=Observe $signer;Need ($diff.nameSetEqual -and $diff.byteTableEqual -and -not $diff.signatureTableEqual -and 'signerThumbprint' -in $diff.changedFiles[0].differentFields -and 'signerSubject' -in $diff.changedFiles[0].differentFields -and $diff.changedFiles[0].current.signerSubjectSha256 -cmatch '^[a-f0-9]{64}$') 'SIGNATURE_METADATA_NOT_CLASSIFIED'
+  $many=CopyPackage;0..11|ForEach-Object{$many.files+=FileRecord ('cache'+$_+'.pnf') ('d'*64) $false};$diff=Observe $many;Need ($diff.changedFileCount -eq 12 -and $diff.changedFiles.Count -eq 8 -and $diff.changedFilesTruncated) 'CHANGED_FILE_BOUND_NOT_ENFORCED'
+  'DRIVER_PACKAGE_DIFF_OBSERVER_PASS addedFileClassified=true byteChangeClassified=true signatureChangeClassified=true maximumChangedFiles=8 maximumEvidenceBytes=16384 canonicalResultsPreserved=true systemQueries=false driverFilesRead=false signatureChecked=false nativeStarted=false serviceInstalled=false'
+}finally{$process.ProcessorAffinity=$affinity;$process.Dispose()}
