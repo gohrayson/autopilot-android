@@ -20,7 +20,7 @@ namespace Autopilot.Tun {
     public const int Protocol=1;
     public const string Version="1.0.0",NativeSha="b5c5fe6acefc43e5fdd057ad7a3640e746c638ea0f659ca014b4c9996067ebbf";
     public const long NativeSize=60469248;
-    public string Root,UserSid,UserDataRoot,ServiceName,PipeName,AppPath,AsarPath,ClientPath,NativePath,GeoPath,ManifestSha256;
+    public string Root,UserSid,UserDataRoot,ServiceName,PipeName,AppPath,AsarPath,ClientPath,NativePath,GeoPath,GeoHash,ManifestSha256;
     public string ServiceHash,ClientHash,AppHash,AsarHash,AppIdentity,AsarIdentity,ClientIdentity;
     public byte[] ContractBytes,ProductBytes;
     public readonly List<IDisposable> Pins=new List<IDisposable>();
@@ -39,8 +39,8 @@ namespace Autopilot.Tun {
         c.AppPath=Path.Combine(InstallRoot,"Autopilot.exe");c.AsarPath=Path.Combine(InstallRoot,"resources","app.asar");c.ClientPath=Path.Combine(InstalledAssetRoot,"AutopilotTunClient.exe");
         c.ServiceHash=Digest(d,"serviceHash");c.ClientHash=Digest(d,"clientHash");c.AppHash=Digest(d,"appExeHash");c.AsarHash=Digest(d,"appAsarHash");c.ManifestSha256=Digest(d,"manifestSha256");
         c.AppIdentity=FileIdentity(d,"appExeIdentity");c.AsarIdentity=FileIdentity(d,"appAsarIdentity");c.ClientIdentity=FileIdentity(d,"clientIdentity");
-        c.NativePath=Path.Combine(c.Root,"mihomo.exe");c.GeoPath=Path.Combine(c.Root,"geoip.metadb");
-        foreach(var entry in new[]{new[]{"AutopilotTunService.exe",c.ServiceHash},new[]{"mihomo.exe",NativeSha},new[]{"geoip.metadb",Digest(d,"geoipHash")},new[]{"windows-tun-contract.json",Digest(d,"contractHash")},new[]{"product-contract.json",Digest(d,"productContractHash")},new[]{"service-manifest.json",c.ManifestSha256}}){string file=Path.Combine(c.Root,entry[0]);c.Pins.Add(WinGuard.Pin(file,false,null));WinGuard.AdminOnly(file,false);if(WinGuard.Hash(file)!=entry[1])throw new IOException("PROTECTED_PAYLOAD_HASH");}
+        c.NativePath=Path.Combine(c.Root,"mihomo.exe");c.GeoPath=Path.Combine(c.Root,"geoip.metadb");c.GeoHash=Digest(d,"geoipHash");
+        foreach(var entry in new[]{new[]{"AutopilotTunService.exe",c.ServiceHash},new[]{"mihomo.exe",NativeSha},new[]{"geoip.metadb",c.GeoHash},new[]{"windows-tun-contract.json",Digest(d,"contractHash")},new[]{"product-contract.json",Digest(d,"productContractHash")},new[]{"service-manifest.json",c.ManifestSha256}}){string file=Path.Combine(c.Root,entry[0]);c.Pins.Add(WinGuard.Pin(file,false,null));WinGuard.AdminOnly(file,false);if(WinGuard.Hash(file)!=entry[1])throw new IOException("PROTECTED_PAYLOAD_HASH");}
         if(!WinGuard.SamePath(Process.GetCurrentProcess().MainModule.FileName,Path.Combine(c.Root,"AutopilotTunService.exe"))||new FileInfo(c.NativePath).Length!=NativeSize)throw new IOException("SERVICE_IMAGE_OR_NATIVE_SIZE");
         c.ContractBytes=File.ReadAllBytes(Path.Combine(c.Root,"windows-tun-contract.json"));c.ProductBytes=File.ReadAllBytes(Path.Combine(c.Root,"product-contract.json"));ValidateRpcContract(c.ContractBytes);
         WinGuard.MakeAdminDirectory(Path.Combine(c.Root,"runtime"));return c;
@@ -73,6 +73,9 @@ namespace Autopilot.Tun {
     readonly TunConfiguration cfg;readonly object gate=new object();readonly ManualResetEvent started=new ManualResetEvent(false);readonly HashSet<string> finished=new HashSet<string>(StringComparer.Ordinal);
     Thread pipeThread,monitorThread;NamedPipeServerStream waiting;volatile bool running=true;Exception startError;CaptureLease lease;ApprovedAppSession approvedApp;string phase="stopped",cleanupOutcome="none";bool cleanupPending=false,restorationVerified=false;string failureCode=null;
     string Journal {get{return Path.Combine(cfg.Root,"lease.json");}}
+    // Only one capture may exist and fresh starts require observed cleanup.
+    // Session identities stay unique; the protected data/cache slot is reused.
+    string CaptureRuntimeDirectory {get{return Path.Combine(cfg.Root,"runtime","capture");}}
     public TunBroker(TunConfiguration configuration){cfg=configuration;}
     public void Start(){WinGuard.BindBrokerLifetime();lock(gate){Recover();}pipeThread=new Thread(PipeLoop){IsBackground=true};monitorThread=new Thread(Monitor){IsBackground=true};pipeThread.Start();monitorThread.Start();if(!started.WaitOne(4000)||startError!=null)throw new IOException("PIPE_START_FAILED");}
     NamedPipeServerStream NewPipe(){var security=new PipeSecurity();security.SetOwner(new SecurityIdentifier(WinGuard.SystemSid));security.SetAccessRuleProtection(true,false);security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier("S-1-5-2"),PipeAccessRights.FullControl,AccessControlType.Deny));foreach(string sid in new[]{WinGuard.SystemSid,WinGuard.Admins})security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(sid),PipeAccessRights.FullControl,AccessControlType.Allow));security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(cfg.UserSid),PipeAccessRights.ReadWrite,AccessControlType.Allow));return new NamedPipeServerStream(cfg.PipeName,PipeDirection.InOut,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous,524292,16388,security);}
@@ -128,13 +131,14 @@ namespace Autopilot.Tun {
     TrustedProfileContext Context(CaptureLease value){return new TrustedProfileContext{ContractBytes=cfg.ContractBytes,ProductContractBytes=cfg.ProductBytes,DeviceName=value.Device,ControllerPort=value.ControlPort,ControllerSecret=value.Secret,BackendPort=value.BackendPort,BackendImagePath=Path.Combine(cfg.UserDataRoot,"runtime","mihomo",TunConfiguration.NativeSha,"mihomo.exe"),GeoAvailable=true};}
     static int FreePort(){var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();try{int port=((IPEndPoint)listener.LocalEndpoint).Port;if(port<1024)throw new IOException("CONTROL_PORT_INVALID");return port;}finally{listener.Stop();}}
     void WriteProfile(CaptureLease value,Dictionary<string,object> policy){string json=Profile.BuildJson(policy,Context(value));WinGuard.WriteAdmin(value.ProfilePath,Encoding.UTF8.GetBytes(json),File.Exists(value.ProfilePath));}
+    void EnsureRuntimeGeo(CaptureLease value){string file=Path.Combine(value.Directory,"geoip.metadb");bool exists=File.Exists(file);if(exists){using(var pin=WinGuard.Pin(file,false,null)){WinGuard.AdminOnly(file,false);if(WinGuard.Hash(file)==cfg.GeoHash)return;}}WinGuard.WriteAdmin(file,File.ReadAllBytes(cfg.GeoPath),exists);}
     void StartCapture(string id,Dictionary<string,object> input,Dictionary<string,object> policy,AuthorizedRequest authorized){
       var baseline=WinGuard.ObserveNetwork();string device="AP-TUN-"+WinGuard.RandomHex(6);if(baseline.Adapters.Any(a=>a.Name==device))throw new IOException("CAPTURE_DEVICE_COLLISION");
-      var value=new CaptureLease{Id=id,Device=device,Directory=Path.Combine(cfg.Root,"runtime",id),Secret=WinGuard.RandomHex(32),ControlPort=FreePort(),BackendPort=PolicyGuard.Number(input,"backendPort"),BackendPid=authorized.Backend.Pid,BackendTicks=authorized.Backend.Ticks,Policy=policy,Baseline=SafeJson.Decode(Encoding.UTF8.GetString(SafeJson.Encode(baseline.Baseline(),524288)),524288)};
+      var value=new CaptureLease{Id=id,Device=device,Directory=CaptureRuntimeDirectory,Secret=WinGuard.RandomHex(32),ControlPort=FreePort(),BackendPort=PolicyGuard.Number(input,"backendPort"),BackendPid=authorized.Backend.Pid,BackendTicks=authorized.Backend.Ticks,Policy=policy,Baseline=SafeJson.Decode(Encoding.UTF8.GetString(SafeJson.Encode(baseline.Baseline(),524288)),524288)};
       value.PolicyFingerprint=NormalizePolicy(policy,Context(value));
-      if(Directory.Exists(value.Directory))throw new IOException("SESSION_DIRECTORY_EXISTS");WinGuard.MakeAdminDirectory(value.Directory);value.ProfilePath=Path.Combine(value.Directory,"profile.json");
+      WinGuard.MakeAdminDirectory(value.Directory);value.ProfilePath=Path.Combine(value.Directory,"profile.json");
       lease=value;phase="starting";failureCode=null;restorationVerified=false;cleanupOutcome="none";try{
-        WriteProfile(value,policy);WinGuard.WriteAdmin(Path.Combine(value.Directory,"geoip.metadb"),File.ReadAllBytes(cfg.GeoPath),false);
+        WriteProfile(value,policy);EnsureRuntimeGeo(value);
         value.Parent=authorized.Parent;authorized.Parent=null;value.Backend=authorized.Backend;authorized.Backend=null;
         foreach(var pin in authorized.Pins)value.Pins.Add(pin);authorized.Pins.Clear();
         SaveLease();value.Child=WinGuard.StartCapture(cfg.NativePath,value.Directory,value.ProfilePath,delegate(ProcessPin child){value.Capture=child;SaveLease();});
@@ -187,7 +191,7 @@ namespace Autopilot.Tun {
       using(var pin=WinGuard.Pin(Journal,false,null)){}WinGuard.AdminOnly(Journal,false);if(new FileInfo(Journal).Length>524288)throw new IOException("RECOVERY_JOURNAL_SIZE");var d=SafeJson.Decode(File.ReadAllText(Journal),524288);
       PolicyGuard.Exact(d,new[]{"schemaVersion","sessionId","device","secret","controlPort","backendPort","backendPid","backendTicks","parentPid","parentTicks","capturePid","captureTicks","ownedGuid","ownedIndices","ownedLuids","baseline","nativeHash"});
       if(PolicyGuard.Number(d,"schemaVersion")!=1||PolicyGuard.Text(d,"nativeHash",64)!=TunConfiguration.NativeSha)throw new IOException("RECOVERY_JOURNAL_VERSION");string id=PolicyGuard.Text(d,"sessionId",32);if(!System.Text.RegularExpressions.Regex.IsMatch(id,"^[a-f0-9]{32}$"))throw new IOException("RECOVERY_SESSION");
-      var value=new CaptureLease{Id=id,Device=PolicyGuard.Text(d,"device",64),Secret=PolicyGuard.Text(d,"secret",128),ControlPort=PolicyGuard.Number(d,"controlPort"),BackendPort=PolicyGuard.Number(d,"backendPort"),BackendPid=PolicyGuard.Number(d,"backendPid"),Directory=Path.Combine(cfg.Root,"runtime",id),Baseline=d["baseline"] as Dictionary<string,object>,OwnedGuid=d["ownedGuid"] as string};
+      var value=new CaptureLease{Id=id,Device=PolicyGuard.Text(d,"device",64),Secret=PolicyGuard.Text(d,"secret",128),ControlPort=PolicyGuard.Number(d,"controlPort"),BackendPort=PolicyGuard.Number(d,"backendPort"),BackendPid=PolicyGuard.Number(d,"backendPid"),Directory=CaptureRuntimeDirectory,Baseline=d["baseline"] as Dictionary<string,object>,OwnedGuid=d["ownedGuid"] as string};
       if(!System.Text.RegularExpressions.Regex.IsMatch(value.Device,"^AP-TUN-[a-f0-9]{12}$")||value.ControlPort<1024||value.ControlPort>65535||value.Baseline==null||!(d["ownedIndices"] is object[])||!(d["ownedLuids"] is object[]))throw new IOException("RECOVERY_JOURNAL_IDENTITY");value.OwnedIndices=((object[])d["ownedIndices"]).Select(v=>Convert.ToInt32(v)).ToArray();if(value.OwnedIndices.Any(v=>v<1))throw new IOException("RECOVERY_INTERFACE_INDEX");value.OwnedLuids=((object[])d["ownedLuids"]).Select(v=>{string text=v as string;ulong luid;if(text==null||!System.Text.RegularExpressions.Regex.IsMatch(text,"^[a-f0-9]{16}$")||!UInt64.TryParse(text,NumberStyles.HexNumber,CultureInfo.InvariantCulture,out luid))throw new IOException("RECOVERY_INTERFACE_LUID");return luid;}).ToArray();
       int pid=Convert.ToInt32(d["capturePid"]);if(pid>0){try{var process=WinGuard.Process(pid);if(process.Ticks.ToString(CultureInfo.InvariantCulture)==PolicyGuard.Text(d,"captureTicks",20)&&WinGuard.SamePath(process.Image,cfg.NativePath)){value.Capture=process;}else process.Dispose();}catch(ArgumentException){}catch(InvalidOperationException){}}
       lease=value;StopCapture("service-recovery");
