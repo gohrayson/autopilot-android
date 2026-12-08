@@ -46,30 +46,48 @@ function Assert-Parent {
   if($owner -ne $cfg.userSid){throw 'SETUP_PARENT_OWNER'}
 }
 function Assert-UserOwner([string]$path,[bool]$directory){$item=Get-Item -LiteralPath $path -Force;if($item.PSIsContainer -ne $directory -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $cfg.userSid){throw 'SETUP_STAGE_OWNER'}}
-function Publish-Result([string]$state,[string]$code){if(!$receipt){return};$bytes=[Text.Encoding]::UTF8.GetBytes((@{state=$state;phase=$state;stage=$stage;code=$code}|ConvertTo-Json -Compress));$receipt.Position=0;$receipt.Write($bytes,0,$bytes.Length);$receipt.SetLength($bytes.Length);$receipt.Flush($true)}
+function Get-SetupFailure([Management.Automation.ErrorRecord]$record){
+  # Only fixed stage labels, type/method names and numeric error metadata leave
+  # this administrator process. Arbitrary exception messages/paths never do.
+  $code='SERVICE_SETUP_FAILED';$foundCode=$false;$frames=New-Object 'Collections.Generic.List[object]';$exception=$record.Exception
+  for($depth=0;$null -ne $exception -and $depth -lt 6;$depth++){
+    $type=$exception.GetType().FullName;if($type -cnotmatch '^[A-Za-z][A-Za-z0-9_.+`]{0,159}$'){$type='System.Exception'}
+    $number=[int]$exception.HResult;$frame=[ordered]@{depth=$depth;type=$type;hResult=$number;hResultHex=('0x{0:x8}' -f [uint32]([long]$number -band 0xffffffffL))}
+    if($exception.Message -cmatch '^[A-Z][A-Z0-9_]{1,70}$'){$frame.code=$exception.Message;if(!$foundCode){$code=$exception.Message;$foundCode=$true}}
+    if($exception -is [ComponentModel.Win32Exception]){$frame.nativeErrorCode=[int]$exception.NativeErrorCode}
+    if($exception -is [Net.Sockets.SocketException]){$socket=[string]$exception.SocketErrorCode;if($socket -cmatch '^[A-Za-z][A-Za-z0-9]{0,63}$'){$frame.socketErrorCode=$socket}}
+    if($null -ne $exception.TargetSite -and $exception.TargetSite.Name -cmatch '^[A-Za-z_.][A-Za-z0-9_.]{0,79}$'){$frame.method=$exception.TargetSite.Name}
+    $frames.Add($frame);$exception=$exception.InnerException
+  }
+  $line=$null;if($null -ne $record.InvocationInfo -and $record.InvocationInfo.ScriptLineNumber -gt 0){$line=[int]$record.InvocationInfo.ScriptLineNumber}
+  return @{code=$code;diagnostic=@{schemaVersion=1;stage=$stage;source='service-setup.ps1';sourceLine=$line;exceptionChain=$frames.ToArray();innerDepthLimitReached=($null -ne $exception)}}
+}
+function Get-SetupResultBytes([string]$state,[string]$code,$diagnostic=$null){$value=@{state=$state;phase=$state;stage=$stage;code=$code};if($null -ne $diagnostic){$value.diagnostic=$diagnostic};$bytes=[Text.Encoding]::UTF8.GetBytes(($value|ConvertTo-Json -Depth 12 -Compress));if($bytes.Length -gt 16384){throw 'SETUP_RECEIPT_BOUND'};return ,$bytes}
+function Publish-Result([string]$state,[string]$code,$diagnostic=$null){if(!$receipt){return};$bytes=Get-SetupResultBytes $state $code $diagnostic;$receipt.Position=0;$receipt.Write($bytes,0,$bytes.Length);$receipt.SetLength($bytes.Length);$receipt.Flush($true)}
 try {
   $keys=@('protocolVersion','serviceVersion','userSid','userDataRoot','parentPid','parentTicks','directory','receiptIdentity','expectedManifestSha256')
   if(@($cfg.PSObject.Properties.Name).Count -ne $keys.Count -or @($cfg.PSObject.Properties.Name|Where-Object{$_ -notin $keys}).Count -ne 0 -or $cfg.protocolVersion -ne 1 -or $cfg.serviceVersion -cne '1.0.0' -or $cfg.userSid -notmatch '^S-1-(?:\d+-){1,14}\d+$' -or $cfg.expectedManifestSha256 -cnotmatch '^[a-f0-9]{64}$' -or $cfg.receiptIdentity -cnotmatch '^[0-9]+:[0-9]+:[0-9]+$'){throw 'SETUP_CONFIG'}
-  Assert-Parent
+  $stage='caller-identity';Assert-Parent
   $dataRoot=Full ([string]$cfg.userDataRoot);$directory=Full ([string]$cfg.directory)
   if((Split-Path -Leaf $dataRoot) -cne 'Autopilot' -or (Split-Path (Split-Path $directory)) -ine $dataRoot -or (Split-Path -Leaf (Split-Path $directory)) -cne 'tun' -or (Split-Path -Leaf $directory) -cnotmatch '^service-setup-[A-Za-z0-9]+$'){throw 'SETUP_STAGE_PATH'}
-  Pin-Ancestors $directory;foreach($folder in @($dataRoot,(Split-Path $directory),$directory)){Assert-UserOwner $folder $true}
+  $stage='stage-ownership';Pin-Ancestors $directory;foreach($folder in @($dataRoot,(Split-Path $directory),$directory)){Assert-UserOwner $folder $true}
   $receiptPath=Join-Path $directory 'setup-state.json';Assert-UserOwner $receiptPath $false
-  $receipt=[AutopilotTunSetupNative]::OpenReceipt($receiptPath,[string]$cfg.receiptIdentity)
+  $stage='receipt-open';$receipt=[AutopilotTunSetupNative]::OpenReceipt($receiptPath,[string]$cfg.receiptIdentity)
+  $stage='administrator'
   $principal=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
   if(!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'SETUP_ADMIN_REQUIRED'}
   $sidHash=(Hash-Bytes ([Text.Encoding]::UTF8.GetBytes([string]$cfg.userSid))).Substring(0,16)
-  $serviceName='AutopilotTun_'+$sidHash;$setupLock=[AutopilotTunSetupNative]::Lock($sidHash)
+  $stage='setup-lock';$serviceName='AutopilotTun_'+$sidHash;$setupLock=[AutopilotTunSetupNative]::Lock($sidHash)
   $stage='payload';Publish-Result 'installing' 'SERVICE_SETUP_RUNNING'
-  Pin-Ancestors $assetRoot
+  $stage='installed-directories';Pin-Ancestors $assetRoot
   foreach($folder in @($appRoot,(Join-Path $appRoot 'resources'),$assetRoot)){Trusted-Installed $folder $true}
-  foreach($file in @($appExe,$appAsar)){Trusted-Installed $file $false}
-  $manifestPath=Join-Path $assetRoot 'service-manifest.json';Trusted-Installed $manifestPath $false
+  $stage='installed-app-files';foreach($file in @($appExe,$appAsar)){Trusted-Installed $file $false}
+  $stage='manifest-read';$manifestPath=Join-Path $assetRoot 'service-manifest.json';Trusted-Installed $manifestPath $false
   $manifestBytes=[IO.File]::ReadAllBytes($manifestPath)
   if($manifestBytes.Length -gt 16384 -or (Hash-Bytes $manifestBytes) -cne $cfg.expectedManifestSha256){throw 'SETUP_MANIFEST_CHANGED'}
   $manifest=[Text.Encoding]::UTF8.GetString($manifestBytes)|ConvertFrom-Json
   if($manifest.protocolVersion -ne 1 -or $manifest.serviceVersion -cne '1.0.0' -or $manifest.serviceFile -cne 'AutopilotTunService.exe' -or $manifest.clientFile -cne 'AutopilotTunClient.exe' -or $manifest.nativeHash -cne 'b5c5fe6acefc43e5fdd057ad7a3640e746c638ea0f659ca014b4c9996067ebbf' -or $manifest.nativeSize -ne 60469248){throw 'SETUP_MANIFEST_IDENTITY'}
-  $serviceSource=Join-Path $assetRoot $manifest.serviceFile;Trusted-Installed $serviceSource $false
+  $stage='service-assembly';$serviceSource=Join-Path $assetRoot $manifest.serviceFile;Trusted-Installed $serviceSource $false
   if((Get-FileHash -LiteralPath $serviceSource -Algorithm SHA256).Hash.ToLowerInvariant() -cne $manifest.serviceHash){throw 'SETUP_SERVICE_HASH'}
   [void][Reflection.Assembly]::LoadFrom($serviceSource)
   $payloads=@(
@@ -80,30 +98,32 @@ try {
     @{source=(Join-Path $assetRoot 'product-contract.json');target='product-contract.json';hash=$manifest.productContractHash},
     @{source=$manifestPath;target='service-manifest.json';hash=$cfg.expectedManifestSha256}
   )
-  foreach($entry in $payloads){Trusted-Installed $entry.source $false;$pin=[Autopilot.Tun.WinGuard]::Pin($entry.source,$false,$null);$pins.Add($pin);$entry.bytes=[IO.File]::ReadAllBytes($entry.source);if((Hash-Bytes $entry.bytes) -cne $entry.hash){throw 'SETUP_PAYLOAD_CHANGED'}}
+  $payloadStages=@('payload-service','payload-native','payload-geoip','payload-contract','payload-product','payload-manifest');$payloadIndex=0
+  foreach($entry in $payloads){$stage=$payloadStages[$payloadIndex++];Trusted-Installed $entry.source $false;$pin=[Autopilot.Tun.WinGuard]::Pin($entry.source,$false,$null);$pins.Add($pin);$entry.bytes=[IO.File]::ReadAllBytes($entry.source);if((Hash-Bytes $entry.bytes) -cne $entry.hash){throw 'SETUP_PAYLOAD_CHANGED'}}
   if($payloads[1].bytes.Length -ne 60469248){throw 'SETUP_NATIVE_SIZE'}
-  [Autopilot.Tun.TunConfiguration]::ValidateRpcContract($payloads[3].bytes)
-  $clientSource=Join-Path $assetRoot 'AutopilotTunClient.exe';Trusted-Installed $clientSource $false
+  $stage='contract-validation';[Autopilot.Tun.TunConfiguration]::ValidateRpcContract($payloads[3].bytes)
+  $stage='app-identity-pins';$clientSource=Join-Path $assetRoot 'AutopilotTunClient.exe';Trusted-Installed $clientSource $false
   foreach($entry in @(@{path=$appExe},@{path=$appAsar},@{path=$clientSource})){$pin=[Autopilot.Tun.WinGuard]::Pin($entry.path,$false,$null);$pins.Add($pin);$entry.identity=$pin.Identity;$entry.hash=[Autopilot.Tun.WinGuard]::Hash($entry.path);if($entry.path -ieq $appExe){$appIdentity=$entry.identity;$appHash=$entry.hash}elseif($entry.path -ieq $appAsar){$asarIdentity=$entry.identity;$asarHash=$entry.hash}else{$clientIdentity=$entry.identity;$clientHash=$entry.hash}}
   if($clientHash -cne $manifest.clientHash){throw 'SETUP_CLIENT_HASH'}
-  $programData=[Environment]::GetFolderPath('CommonApplicationData');$pins.Add([AutopilotTunSetupNative]::PinDirectory($programData))
+  $stage='programdata-root';$programData=[Environment]::GetFolderPath('CommonApplicationData');$pins.Add([AutopilotTunSetupNative]::PinDirectory($programData))
   foreach($folder in @((Join-Path $programData 'Autopilot'),(Join-Path $programData 'Autopilot\TunService'))){[Autopilot.Tun.WinGuard]::MakeAdminDirectory($folder);$pins.Add([Autopilot.Tun.WinGuard]::Pin($folder,$true,$null))}
-  $destination=Join-Path $programData ('Autopilot\TunService\'+$sidHash);[Autopilot.Tun.WinGuard]::MakeAdminDirectory($destination);$pins.Add([Autopilot.Tun.WinGuard]::Pin($destination,$true,$null))
+  $stage='programdata-user';$destination=Join-Path $programData ('Autopilot\TunService\'+$sidHash);[Autopilot.Tun.WinGuard]::MakeAdminDirectory($destination);$pins.Add([Autopilot.Tun.WinGuard]::Pin($destination,$true,$null))
   $expectedBinary='"'+(Join-Path $destination 'AutopilotTunService.exe')+'" "'+(Join-Path $destination 'config.json')+'"'
-  $existing=Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+  $stage='existing-service';$existing=Get-Service -Name $serviceName -ErrorAction SilentlyContinue
   if($existing){$serviceInfo=Get-CimInstance Win32_Service -Filter "Name='$serviceName'";if($serviceInfo.PathName -cne $expectedBinary -or $serviceInfo.StartName -cne 'LocalSystem'){throw 'SETUP_EXISTING_SERVICE_IDENTITY'};if($existing.Status -ne 'Stopped'){Assert-Parent;Stop-Service -Name $serviceName -ErrorAction Stop;$existing.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(35))}}
   $stage='copy';Assert-Parent
-  foreach($entry in $payloads){[Autopilot.Tun.WinGuard]::WriteAdmin((Join-Path $destination $entry.target),$entry.bytes,(Test-Path -LiteralPath (Join-Path $destination $entry.target)))}
+  $copyStages=@('copy-service','copy-native','copy-geoip','copy-contract','copy-product','copy-manifest');$payloadIndex=0
+  foreach($entry in $payloads){$stage=$copyStages[$payloadIndex++];[Autopilot.Tun.WinGuard]::WriteAdmin((Join-Path $destination $entry.target),$entry.bytes,(Test-Path -LiteralPath (Join-Path $destination $entry.target)))}
   $serviceConfig=@{protocolVersion=1;serviceVersion='1.0.0';serviceName=$serviceName;pipeName=$serviceName;userSid=[string]$cfg.userSid;userDataRoot=$dataRoot;serviceHash=[string]$manifest.serviceHash;clientHash=$clientHash;nativeHash=[string]$manifest.nativeHash;nativeSize=60469248;geoipHash=[string]$manifest.geoipHash;contractHash=[string]$manifest.contractHash;productContractHash=[string]$manifest.productContractHash;appExeHash=$appHash;appAsarHash=$asarHash;appExeIdentity=$appIdentity;appAsarIdentity=$asarIdentity;clientIdentity=$clientIdentity;manifestSha256=[string]$cfg.expectedManifestSha256}
-  [Autopilot.Tun.WinGuard]::WriteAdmin((Join-Path $destination 'config.json'),[Text.Encoding]::UTF8.GetBytes(($serviceConfig|ConvertTo-Json -Depth 5 -Compress)),(Test-Path -LiteralPath (Join-Path $destination 'config.json')))
+  $stage='write-config';[Autopilot.Tun.WinGuard]::WriteAdmin((Join-Path $destination 'config.json'),[Text.Encoding]::UTF8.GetBytes(($serviceConfig|ConvertTo-Json -Depth 5 -Compress)),(Test-Path -LiteralPath (Join-Path $destination 'config.json')))
   $stage='service';Assert-Parent
-  if(!$existing){[void](New-Service -Name $serviceName -BinaryPathName $expectedBinary -DisplayName 'Autopilot Network Tunnel' -Description 'Closed whole-device capture broker for Autopilot.' -StartupType Automatic)}else{Set-Service -Name $serviceName -StartupType Automatic}
-  [AutopilotTunSetupNative]::ServiceSecurity($serviceName,[string]$cfg.userSid)
-  Start-Service -Name $serviceName -ErrorAction Stop;$service=Get-Service -Name $serviceName;$service.WaitForStatus('Running',[TimeSpan]::FromSeconds(20))
+  $stage='scm-register';if(!$existing){[void](New-Service -Name $serviceName -BinaryPathName $expectedBinary -DisplayName 'Autopilot Network Tunnel' -Description 'Closed whole-device capture broker for Autopilot.' -StartupType Automatic)}else{Set-Service -Name $serviceName -StartupType Automatic}
+  $stage='scm-security';[AutopilotTunSetupNative]::ServiceSecurity($serviceName,[string]$cfg.userSid)
+  $stage='scm-start';Start-Service -Name $serviceName -ErrorAction Stop;$service=Get-Service -Name $serviceName;$stage='scm-wait';$service.WaitForStatus('Running',[TimeSpan]::FromSeconds(20))
   $stage='complete';Publish-Result 'complete' 'SERVICE_SETUP_COMPLETE'
 } catch {
-  $code=if($_.Exception.Message -cmatch '^[A-Z][A-Z0-9_]{1,70}$'){$_.Exception.Message}else{'SERVICE_SETUP_FAILED'}
-  Publish-Result 'failed' $code
+  $failure=Get-SetupFailure $_
+  Publish-Result 'failed' $failure.code $failure.diagnostic
 } finally {
   if($receipt){$receipt.Dispose()};foreach($pin in $pins){try{$pin.Dispose()}catch{}};if($setupLock){try{$setupLock.ReleaseMutex()}finally{$setupLock.Dispose()}}
 }

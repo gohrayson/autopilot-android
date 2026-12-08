@@ -58,6 +58,26 @@ exception diagnostics can be checked without creating certificates or sockets:
 .\scripts\tun-service-acceptance\verify-exception-diagnostics.ps1
 ```
 
+Administrator setup failures retain the first bounded closed uppercase code in
+their inner exception chain. The pinned setup receipt carries only fixed stages,
+type/method names, numeric HResult/native codes and a line number; arbitrary error
+messages, paths and tokens are never included. The harness validates and retains
+that receipt before checking completion. The actual production formatter/JSON/
+receiver pipeline has a pure Framework PowerShell 5.1 check:
+
+```powershell
+.\scripts\tun-service-acceptance\verify-setup-diagnostics.ps1
+```
+
+The TLS leaf uses the shared fixture's fresh, user-scoped, nonexportable named CNG
+key. Its proof is recorded; TLS users and the leaf certificate are disposed before
+deleting that exact creation handle through CNG and verifying absence. No private
+key artifact, PFX import/export, or certificate-validation override is used.
+Before the parent or TUN starts, the same shared `StrictDohPreflight` performs one
+owned-loopback DNS exchange with standard chain/IP-SAN validation. Its fixed proof
+and bounded message-free TLS error frames are retained; no alternate TLS variant
+or permissive validation path is added.
+
 The domain probe also verifies a real owned DoH A answer and its actual remote
 address. Crash-generation probes reuse that retained literal address through a
 fresh capture without an application DNS lookup; this is an OS socket test and

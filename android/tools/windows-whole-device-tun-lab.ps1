@@ -417,6 +417,69 @@ using System.Threading;
 using System.Threading.Tasks;
 
 // Hosted disposable-fixture helper. No real provider or Internet forwarding.
+public static class FixtureTlsDiagnostic {
+    public static Dictionary<string, object> Describe(string role, string stage, Exception error, bool? hasPrivateKey) {
+        var frames = new List<Dictionary<string, object>>();
+        for (int depth = 0; error != null && depth < 6; depth++, error = error.InnerException) {
+            string type = error.GetType().Name;
+            if (!System.Text.RegularExpressions.Regex.IsMatch(type, "^[A-Za-z0-9_.+]{1,96}$")) type = "Exception";
+            var frame = new Dictionary<string, object> {{"depth", depth}, {"type", type}, {"hResult", error.HResult}, {"hResultHex", "0x" + unchecked((uint)error.HResult).ToString("X8")}};
+            if (error is System.ComponentModel.Win32Exception native) {
+                frame["nativeErrorCode"] = native.NativeErrorCode; frame["nativeErrorCodeHex"] = "0x" + unchecked((uint)native.NativeErrorCode).ToString("X8");
+            }
+            if (error is SocketException socket) frame["socketErrorCode"] = socket.SocketErrorCode.ToString();
+            frames.Add(frame);
+        }
+        return new Dictionary<string, object> {{"role", role}, {"stage", stage}, {"success", false}, {"hasPrivateKey", hasPrivateKey}, {"frames", frames.ToArray()}, {"messagesIncluded", false}};
+    }
+}
+public sealed class OwnedFixtureLeafKey : IDisposable {
+    readonly string name;
+    readonly System.Security.Cryptography.CngProvider provider = System.Security.Cryptography.CngProvider.MicrosoftSoftwareKeyStorageProvider;
+    System.Security.Cryptography.CngKey key;
+    System.Security.Cryptography.RSACng rsa;
+    bool created, deleted, absenceVerified;
+    OwnedFixtureLeafKey(string nonce) { name = "AutopilotFixtureTLS-" + nonce; }
+    public System.Security.Cryptography.RSA Rsa { get { if (rsa == null || deleted) throw new ObjectDisposedException(nameof(OwnedFixtureLeafKey)); return rsa; } }
+    public static OwnedFixtureLeafKey Create(string nonce) {
+        if (nonce == null || !System.Text.RegularExpressions.Regex.IsMatch(nonce, "^[a-f0-9]{32}$")) throw new IOException("OWNED_TLS_KEY_NONCE");
+        var owner = new OwnedFixtureLeafKey(nonce);
+        if (System.Security.Cryptography.CngKey.Exists(owner.name, owner.provider, System.Security.Cryptography.CngKeyOpenOptions.None)) throw new IOException("OWNED_TLS_KEY_ALREADY_EXISTS");
+        try {
+            var options = new System.Security.Cryptography.CngKeyCreationParameters {
+                Provider = owner.provider, KeyCreationOptions = System.Security.Cryptography.CngKeyCreationOptions.None,
+                ExportPolicy = System.Security.Cryptography.CngExportPolicies.None,
+                KeyUsage = System.Security.Cryptography.CngKeyUsages.Signing | System.Security.Cryptography.CngKeyUsages.Decryption,
+                UIPolicy = new System.Security.Cryptography.CngUIPolicy(System.Security.Cryptography.CngUIProtectionLevels.None)
+            };
+            options.Parameters.Add(new System.Security.Cryptography.CngProperty("Length", BitConverter.GetBytes(2048), System.Security.Cryptography.CngPropertyOptions.None));
+            // No overwrite flag and no existing-key open: this object owns only
+            // the exact new user-scoped key it successfully creates here.
+            owner.key = System.Security.Cryptography.CngKey.Create(System.Security.Cryptography.CngAlgorithm.Rsa, owner.name, options);
+            owner.created = true;
+            if (owner.key.IsEphemeral || owner.key.IsMachineKey || owner.key.KeyName != owner.name || !owner.key.Provider.Equals(owner.provider) || owner.key.ExportPolicy != System.Security.Cryptography.CngExportPolicies.None || owner.key.KeySize != 2048) throw new IOException("OWNED_TLS_KEY_READBACK");
+            owner.rsa = new System.Security.Cryptography.RSACng(owner.key);
+            return owner;
+        } catch { if (owner.created) owner.CloseAndDelete(); throw; }
+    }
+    public Dictionary<string, object> Proof() {
+        return new Dictionary<string, object> {{"name", name}, {"provider", provider.Provider}, {"scope", "current-user"}, {"ownedCreated", created}, {"persisted", true}, {"exportable", false}, {"privateKeyExported", false}, {"deleted", deleted}, {"absentAfterCleanup", absenceVerified}};
+    }
+    public Dictionary<string, object> CloseAndDelete() {
+        if (!created) throw new IOException("OWNED_TLS_KEY_NOT_OWNED");
+        if (!deleted) {
+            if (rsa != null) { rsa.Dispose(); rsa = null; }
+            if (key == null || key.KeyName != name || !key.Provider.Equals(provider) || key.IsMachineKey || key.IsEphemeral) throw new IOException("OWNED_TLS_KEY_CLEANUP_IDENTITY");
+            // Call only after all TLS/certificate users have been disposed.
+            // Delete acts on this exact creation handle, never a name pattern.
+            key.Delete(); key.Dispose(); key = null; deleted = true;
+        }
+        absenceVerified = !System.Security.Cryptography.CngKey.Exists(name, provider, System.Security.Cryptography.CngKeyOpenOptions.None);
+        if (!absenceVerified) throw new IOException("OWNED_TLS_KEY_CLEANUP_NOT_ABSENT");
+        return Proof();
+    }
+    public void Dispose() { CloseAndDelete(); }
+}
 public sealed class WholeDeviceFixture : IDisposable {
     public readonly string Marker;
     public readonly ConcurrentQueue<string> TcpHits = new ConcurrentQueue<string>();
@@ -424,6 +487,8 @@ public sealed class WholeDeviceFixture : IDisposable {
     public readonly ConcurrentQueue<string> DnsHits = new ConcurrentQueue<string>();
     public readonly ConcurrentQueue<string> SocksHits = new ConcurrentQueue<string>();
     public readonly ConcurrentQueue<string> Errors = new ConcurrentQueue<string>();
+    public readonly ConcurrentQueue<Dictionary<string, object>> TlsDiagnostics = new ConcurrentQueue<Dictionary<string, object>>();
+    int tlsDiagnosticCount;
     public int DeniedBackgroundConnections, DeniedBackgroundDns;
     readonly CancellationTokenSource cancel = new CancellationTokenSource(TimeSpan.FromMinutes(10));
     readonly ConcurrentBag<IDisposable> sockets = new ConcurrentBag<IDisposable>();
@@ -434,6 +499,10 @@ public sealed class WholeDeviceFixture : IDisposable {
     public int EchoPort { get { return ((IPEndPoint)echo.LocalEndpoint).Port; } }
     public int SocksPort { get { return ((IPEndPoint)socks.LocalEndpoint).Port; } }
     public int DohPort { get { return ((IPEndPoint)doh.LocalEndpoint).Port; } }
+    void TlsFailure(string role, string stage, Exception error) {
+        if (cancel.IsCancellationRequested) return;
+        if (Interlocked.Increment(ref tlsDiagnosticCount) <= 16) TlsDiagnostics.Enqueue(FixtureTlsDiagnostic.Describe(role, stage, error, certificate.HasPrivateKey));
+    }
     public WholeDeviceFixture(string marker, X509Certificate2 serverCertificate) {
         Marker = marker; certificate = serverCertificate;
         echo = new TcpListener(IPAddress.Loopback, 0); echo.Start();
@@ -571,17 +640,67 @@ public sealed class WholeDeviceFixture : IDisposable {
         return new byte[] { question[0], question[1], 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0 }.Concat(question.Skip(12).Take(questionEnd - 12)).Concat(new byte[] { 0xc0, 0x0c, 0, (byte)type, 0, 1, 0, 0, 0, 0, (byte)(data.Length >> 8), (byte)data.Length }).Concat(data).ToArray();
     }
     void Doh(TcpClient client) {
-        using (var tls = new SslStream(client.GetStream(), false)) {
+        string stage = "server-create-ssl";
+        try { using (var tls = new SslStream(client.GetStream(), false)) {
+            tls.ReadTimeout = 7000; tls.WriteTimeout = 7000;
+            stage = "server-authenticate";
             tls.AuthenticateAsServer(new SslServerAuthenticationOptions { ServerCertificate = certificate, ClientCertificateRequired = false, EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13, ApplicationProtocols = new List<SslApplicationProtocol> { SslApplicationProtocol.Http11 } });
-            tls.ReadTimeout = 10000; tls.WriteTimeout = 10000;
+            stage = "server-http-request";
             string request = Encoding.ASCII.GetString(Line(tls)); var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             for (int n = 0; n < 64; n++) { string line = Encoding.ASCII.GetString(Line(tls, 8192)).TrimEnd('\r', '\n'); if (line.Length == 0) break; int colon = line.IndexOf(':'); if (colon <= 0) throw new IOException("HTTP_HEADER"); headers[line.Substring(0, colon)] = line.Substring(colon + 1).Trim(); if (n == 63) throw new IOException("HTTP_HEADER_BOUND"); }
             byte[] query;
             if (request.StartsWith("POST /dns-query HTTP/1.1", StringComparison.Ordinal)) { int length; if (!headers.TryGetValue("Content-Length", out string value) || !Int32.TryParse(value, out length) || length < 17 || length > 16384) throw new IOException("DOH_SIZE"); query = Read(tls, length); }
             else if (request.StartsWith("GET /dns-query?dns=", StringComparison.Ordinal)) { string encoded = request.Substring(19).Split(' ')[0].Replace('-', '+').Replace('_', '/'); query = Convert.FromBase64String(encoded.PadRight((encoded.Length + 3) / 4 * 4, '=')); }
             else throw new IOException("DOH_METHOD");
+            stage = "server-dns-answer";
             byte[] answer = DnsAnswer(query); byte[] response = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: " + answer.Length + "\r\nConnection: close\r\n\r\n"); tls.Write(response); tls.Write(answer); tls.Flush();
+        } } catch (Exception error) { TlsFailure("server", stage, error); throw; }
+    }
+    static async Task<byte[]> TlsRead(Stream stream, int length, CancellationToken token) {
+        if (length < 0 || length > 16384) throw new IOException("PREFLIGHT_READ_BOUND");
+        var bytes = new byte[length]; int at = 0;
+        while (at < length) { int count = await stream.ReadAsync(bytes.AsMemory(at, length - at), token); if (count == 0) throw new EndOfStreamException(); at += count; }
+        return bytes;
+    }
+    static async Task<string> TlsLine(Stream stream, CancellationToken token) {
+        using (var line = new MemoryStream()) {
+            for (int count = 0; count < 8192; count++) { byte[] value = await TlsRead(stream, 1, token); line.WriteByte(value[0]); if (value[0] == 10) return Encoding.ASCII.GetString(line.ToArray()).TrimEnd('\r', '\n'); }
+            throw new IOException("PREFLIGHT_LINE_BOUND");
         }
+    }
+    public Dictionary<string, object> StrictDohPreflight(string name) { return StrictDohPreflightAsync(name).GetAwaiter().GetResult(); }
+    async Task<Dictionary<string, object>> StrictDohPreflightAsync(string name) {
+        string stage = "client-question";
+        try {
+            if (name == null || !name.EndsWith(".whole-device.autopilot.test", StringComparison.Ordinal) || name.Length > 253) throw new IOException("PREFLIGHT_NAME");
+            using (var question = new MemoryStream()) {
+                question.Write(new byte[] { 0x6a, 0x77, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 });
+                foreach (string label in name.Split('.')) { if (!System.Text.RegularExpressions.Regex.IsMatch(label, "^[a-z0-9-]{1,63}$")) throw new IOException("PREFLIGHT_LABEL"); byte[] bytes = Encoding.ASCII.GetBytes(label); question.WriteByte((byte)bytes.Length); question.Write(bytes); }
+                question.Write(new byte[] { 0, 0, 16, 0, 1 }); byte[] query = question.ToArray();
+                using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token)) using (var client = new TcpClient(AddressFamily.InterNetwork)) {
+                    deadline.CancelAfter(8000); stage = "client-connect";
+                    await client.ConnectAsync(IPAddress.Loopback, DohPort, deadline.Token);
+                    using (var tls = new SslStream(client.GetStream(), false)) {
+                        stage = "client-authenticate";
+                        // Standard trusted-chain and IP-SAN validation. There is
+                        // no callback, custom trust override or TLS downgrade.
+                        await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "1.1.1.1", EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13, ApplicationProtocols = new List<SslApplicationProtocol> { SslApplicationProtocol.Http11 } }, deadline.Token);
+                        stage = "client-http-send";
+                        byte[] header = Encoding.ASCII.GetBytes("POST /dns-query HTTP/1.1\r\nHost: 1.1.1.1\r\nContent-Type: application/dns-message\r\nContent-Length: " + query.Length + "\r\nConnection: close\r\n\r\n");
+                        await tls.WriteAsync(header, deadline.Token); await tls.WriteAsync(query, deadline.Token); await tls.FlushAsync(deadline.Token);
+                        stage = "client-http-response";
+                        string status = await TlsLine(tls, deadline.Token); if (!status.StartsWith("HTTP/1.1 200 ", StringComparison.Ordinal)) throw new IOException("PREFLIGHT_HTTP_STATUS");
+                        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        for (int index = 0; index < 64; index++) { string line = await TlsLine(tls, deadline.Token); if (line.Length == 0) break; int colon = line.IndexOf(':'); if (colon <= 0 || index == 63) throw new IOException("PREFLIGHT_HTTP_HEADER"); headers[line.Substring(0, colon)] = line.Substring(colon + 1).Trim(); }
+                        if (!headers.TryGetValue("Content-Length", out string text) || !Int32.TryParse(text, out int length) || length < 17 || length > 16384 || !headers.TryGetValue("Content-Type", out string content) || content != "application/dns-message") throw new IOException("PREFLIGHT_HTTP_SIZE_OR_TYPE");
+                        stage = "client-dns-marker";
+                        byte[] answer = await TlsRead(tls, length, deadline.Token), expected = Encoding.ASCII.GetBytes(Marker);
+                        if (answer.Length < query.Length + 13 + expected.Length || answer[0] != query[0] || answer[1] != query[1] || (answer[3] & 15) != 0 || answer[6] != 0 || answer[7] != 1 || answer[answer.Length - expected.Length - 1] != expected.Length || !answer.Skip(answer.Length - expected.Length).SequenceEqual(expected) || !DnsHits.Contains(name + "|16|trusted-tls")) throw new IOException("PREFLIGHT_DNS_MARKER");
+                        return new Dictionary<string, object> {{"status", "PASS"}, {"transport", "owned-loopback"}, {"targetHost", "1.1.1.1"}, {"strictCertificateValidation", true}, {"validationCallbackInstalled", false}, {"protocol", tls.SslProtocol.ToString()}, {"httpStatus", 200}, {"exactDnsMarker", true}, {"ownedDnsHitObserved", true}, {"systemResolverUsed", false}, {"tunActive", false}};
+                    }
+                }
+            }
+        } catch (Exception error) { TlsFailure("client", stage, error); throw new IOException("OWNED_STRICT_TLS_PREFLIGHT_FAILED"); }
     }
     public static bool ContainsEmbeddedDll(string exe, string dll) {
         byte[] hay = File.ReadAllBytes(exe), needle = File.ReadAllBytes(dll);
@@ -1230,7 +1349,7 @@ $receipt = [ordered]@{
 $ownedChildren = [Collections.Generic.List[object]]::new()
 $ownedAdapters = [Collections.Generic.List[object]]::new()
 $fixture = $null; $stream = $null; $api = $null; $baseline = $null; $failure = $null
-$rootCertificate = $null; $leafCertificate = $null; $rootKey = $null; $leafKey = $null
+$rootCertificate = $null; $leafCertificate = $null; $rootKey = $null; $leafKey = $null; $ownedLeafKey = $null
 $ownedRootThumbprint = $null; $ownedRootSha = $null; $ownedRootCleanupEligible = $false; $signedPackageProof = $null
 
 function New-OwnedDirectory([string]$Name) {
@@ -1633,7 +1752,9 @@ public static class FixtureProfileMain {
     [IO.File]::WriteAllText($script:policyFile,'{"globalMode":true,"splitMode":"off","bypassApps":[],"onlyApps":[],"directDomains":[],"proxyDomains":[]}',[Text.UTF8Encoding]::new($false))
     # Owned temporary CA is the only trust-store mutation. This is necessary
     # for native strict TLS to the fixed 1.1.1.1 DoH address; no TLS bypass exists.
-    $rootKey=[Security.Cryptography.RSA]::Create(2048);$leafKey=[Security.Cryptography.RSA]::Create(2048)
+    $rootKey=[Security.Cryptography.RSA]::Create(2048)
+    $ownedLeafKey=[OwnedFixtureLeafKey]::Create($nonce);$leafKey=$ownedLeafKey.Rsa
+    $receipt.ownedLeafKey=$ownedLeafKey.Proof()
     $rootRequest=[Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=Autopilot-owned-lab-$nonce",$rootKey,[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1)
     $rootRequest.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($true,$false,0,$true))
     $rootRequest.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(([Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyCertSign -bor [Security.Cryptography.X509Certificates.X509KeyUsageFlags]::CrlSign),$true))
@@ -1649,6 +1770,9 @@ public static class FixtureProfileMain {
     $store=[Security.Cryptography.X509Certificates.X509Store]::new('Root','LocalMachine')
     try{$store.Open('ReadWrite');if(@($store.Certificates | Where-Object Thumbprint -ceq $ownedRootThumbprint).Count){throw 'Generated fixture CA already exists; refusing shared trust mutation.'};$ownedRootCleanupEligible=$true;$store.Add([Security.Cryptography.X509Certificates.X509Certificate2]::new($rootCertificate.RawData))}finally{$store.Dispose()}
     $fixture=[WholeDeviceFixture]::new("AUTOPILOT_WHOLE_TUN_$nonce",$leafCertificate)
+    $receipt.ownedTlsPreflight=[ordered]@{status='RUNNING';targetHost='1.1.1.1';strictCertificateValidation=$true;tunActive=$false}
+    try{$receipt.ownedTlsPreflight=$fixture.StrictDohPreflight("tls-$nonce.whole-device.autopilot.test")}
+    catch{$receipt.ownedTlsPreflight=[ordered]@{status='FAILED';targetHost='1.1.1.1';strictCertificateValidation=$true;tunActive=$false;diagnostics='fixture.json'};throw}
     $handler=[Net.Http.HttpClientHandler]::new();$handler.UseProxy=$false;$api=[Net.Http.HttpClient]::new($handler);$api.Timeout=[TimeSpan]::FromSeconds(3)
     $receipt.driverObservations=@()
     foreach($phase in @('stop','capture-crash','backend-crash')){
@@ -1747,7 +1871,7 @@ finally{
         }
     }
     foreach($adapter in $ownedAdapters){try{if(@(Get-NetAdapter -IncludeHidden | Where-Object {[string]$_.InterfaceGuid -eq $adapter.Guid}).Count -or @(Get-NetRoute -PolicyStore ActiveStore | Where-Object InterfaceIndex -eq $adapter.Index).Count){$receipt.errors+='residual owned TUN adapter/routes';$receipt.status='FAILED'}}catch{$receipt.errors+='owned adapter cleanup observation failed';$receipt.status='FAILED'}}
-    if($null -ne $fixture){try{$fixture.Dispose()}catch{$receipt.errors+='fixture socket/task cleanup failed';$receipt.status='FAILED'};Write-Json 'fixture.json' @{tcpHits=$fixture.TcpHits.ToArray();udpHits=$fixture.UdpHits.ToArray();dnsHits=$fixture.DnsHits.ToArray();socksHits=$fixture.SocksHits.ToArray();deniedBackgroundConnections=$fixture.DeniedBackgroundConnections;deniedBackgroundDns=$fixture.DeniedBackgroundDns;errors=$fixture.Errors.ToArray()}}
+    if($null -ne $fixture){try{$fixture.Dispose()}catch{$receipt.errors+='fixture socket/task cleanup failed';$receipt.status='FAILED'};Write-Json 'fixture.json' @{tcpHits=$fixture.TcpHits.ToArray();udpHits=$fixture.UdpHits.ToArray();dnsHits=$fixture.DnsHits.ToArray();socksHits=$fixture.SocksHits.ToArray();deniedBackgroundConnections=$fixture.DeniedBackgroundConnections;deniedBackgroundDns=$fixture.DeniedBackgroundDns;errors=$fixture.Errors.ToArray();tlsDiagnostics=$fixture.TlsDiagnostics.ToArray()}}
     if($null -ne $api){$api.Dispose()}
     if($ownedRootCleanupEligible){
         $store=[Security.Cryptography.X509Certificates.X509Store]::new('Root','LocalMachine')
@@ -1760,6 +1884,10 @@ finally{
         }catch{$receipt.errors+='owned temporary CA cleanup failed';$receipt.status='FAILED'}finally{$store.Dispose()}
     }
     foreach($value in @($leafCertificate,$rootCertificate,$leafKey,$rootKey)){if($null -ne $value){$value.Dispose()}}
+    if($null -ne $ownedLeafKey){
+        try{$receipt.ownedLeafKey=$ownedLeafKey.CloseAndDelete()}
+        catch{$receipt.ownedLeafKey=$ownedLeafKey.Proof();$receipt.ownedLeafKey['cleanupError']=[FixtureTlsDiagnostic]::Describe('key','cleanup',$_.Exception,$null);$receipt.errors+='owned leaf CNG key cleanup failed';$receipt.status='FAILED'}
+    }
     if($null -ne $baseline){try{Assert-HostInvariant}catch{$receipt.errors+='preexisting default-route/DNS invariant was not restored';$receipt.status='FAILED'}}
     $receipt.finishedAt=[DateTime]::UtcNow.ToString('o');Write-Json 'receipt.json' $receipt
     Write-Output ($receipt|ConvertTo-Json -Depth 30)
