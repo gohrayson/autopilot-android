@@ -112,6 +112,13 @@ function Select-ServiceFailureEvidence($Value){
   if($null -ne $Value.PSObject.Properties['captureExitCode']){Need (($Value.captureExitCode -is [int] -or $Value.captureExitCode -is [long]) -and $Value.captureExitCode -ge [int]::MinValue -and $Value.captureExitCode -le [int]::MaxValue) 'Capture exit code invalid.';$safe.captureExitCode=$Value.captureExitCode}
   Need ([Text.Encoding]::UTF8.GetByteCount(($safe|ConvertTo-Json -Depth 12 -Compress)) -le 16384) 'Service diagnostic evidence bound exceeded.';return $safe
 }
+function Get-DiagnosticCatalogHash([string]$Image){
+  # The catalog is in protected ProgramData, outside the native lab. Keep the
+  # lab-only Get-Sha contract and hash this fixed bounded image separately.
+  $item=[IO.FileInfo]::new($Image);Assert-NoReparse $item.DirectoryName
+  Need ($item.Exists -and $item.Name -ceq 'AutopilotTunService.exe' -and $item.Length -gt 0 -and $item.Length -le 4MB -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Diagnostic catalog image invalid.'
+  return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($item.FullName))).ToLowerInvariant()
+}
 function Save-ServiceFailureEvidence {
   $path=Join-Path $protectedRoot 'runtime\failure.json';if(-not [IO.File]::Exists($path)){return};Assert-NoReparse $path;Need (-not ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) 'Service failure file reparse point invalid.'
   $acl=Get-Acl -LiteralPath $path;Need ($acl.AreAccessRulesProtected -and $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cin @('S-1-5-18','S-1-5-32-544')) 'Service failure file owner invalid.'
@@ -119,7 +126,7 @@ function Save-ServiceFailureEvidence {
   $stream=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read);try{Need ($stream.Length -gt 0 -and $stream.Length -le 16384) 'Service failure file bound invalid.';$reader=[IO.StreamReader]::new($stream,[Text.UTF8Encoding]::new($false,$true),$false,1024,$true);try{$value=$reader.ReadToEnd()|ConvertFrom-Json}finally{$reader.Dispose()}}finally{$stream.Dispose()}
   # Validate the stage with the same catalog as the actual production service.
   # Loading this pinned assembly never executes its service entrypoint.
-  $image=Join-Path $protectedRoot 'AutopilotTunService.exe';Need ((Get-Sha $image) -ceq $manifest.serviceHash) 'Diagnostic stage catalog assembly hash differs.';$null=[Reflection.Assembly]::LoadFrom($image)
+  $image=Join-Path $protectedRoot 'AutopilotTunService.exe';Need ((Get-DiagnosticCatalogHash $image) -ceq $manifest.serviceHash) 'Diagnostic stage catalog assembly hash differs.';$null=[Reflection.Assembly]::LoadFrom($image)
   $receipt.serviceFailureDiagnostic=Select-ServiceFailureEvidence $value
 }
 function Case([string]$Name,[scriptblock]$Work){$script:acceptanceStage=$Name;$proof=& $Work;$receipt.cases+=([ordered]@{name=$Name;status='PASS';proof=$proof});return $proof}

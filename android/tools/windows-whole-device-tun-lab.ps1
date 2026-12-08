@@ -1773,11 +1773,11 @@ function Probe-BackendLoopExemption([int]$CapturePort,[string]$CaptureSecret,[st
     # This dedicated backend intentionally has no physical-interface binding:
     # it exercises the process rule, not production underlay selection.
     $backend=New-Backend "loop-$Label" ([WholeDeviceFixture]::FreeTcpPort()) '203.0.113.8'
-    $attempt=$null
+    $attempt=$null;$evidence=$null
     try{
         $identity=Prove-BackendIdentity $backend
         $started=[DateTimeOffset]::UtcNow
-        $evidence=[ordered]@{status='PENDING-native-completion-log';processPathVerified=$false;backendPid=$backend.Child.Process.Id;backendIdentity=$identity;sourceIP=$null;sourcePort=$null;destination='203.0.113.8';destinationPort=$fixture.SocksPort;pendingOwnerPid=$null;pendingTcpState=$null;pendingTupleObservedAt=$null;attemptStarted=$started.ToString('o');attemptEnded=$null;nativeRule=$null;chains=@();exactCompletionWarningObserved=$false;fixtureBackendUnderlayBinding=$false;productionBindingChanged=$false;directDialCompleted=$false;realProviderConnectivity=$false;scope='real rule matched DIRECT; physical end-to-end provider unverified'}
+        $evidence=[ordered]@{status='PENDING-native-completion-log';processPathVerified=$false;backendPid=$backend.Child.Process.Id;backendIdentity=$identity;sourceIP=$null;sourcePort=$null;destination='203.0.113.8';destinationPort=$fixture.SocksPort;pendingOwnerPid=$null;pendingTcpState=$null;pendingTupleObservedAt=$null;attemptStarted=$started.ToString('o');socketReadCompletedAt=$null;backendProducerStopVerified=$false;attemptEnded=$null;nativeRule=$null;chains=@();exactCompletionWarningObserved=$false;fixtureBackendUnderlayBinding=$false;productionBindingChanged=$false;directDialCompleted=$false;realProviderConnectivity=$false;scope='real rule matched DIRECT; physical end-to-end provider unverified'}
         $attempt=[WholeDeviceFixture]::BeginSocksAttempt($backend.Port,'203.0.113.7',$fixture.EchoPort)
         Wait-Gate "$Label owned pending backend TCP tuple" {
             if($backend.Child.Process.HasExited){throw 'Loop rule backend exited before pending socket ownership proof.'}
@@ -1790,13 +1790,25 @@ function Probe-BackendLoopExemption([int]$CapturePort,[string]$CaptureSecret,[st
         # its bounded failure to finish, then verify its positive rule warning
         # from the owned capture stdout after that capture has stopped.
         $evidence['socksConnectCompletion']=[WholeDeviceFixture]::ReadSocksConnectCompletion($attempt.GetStream(),8000)
-        $evidence.attemptEnded=[DateTimeOffset]::UtcNow.ToString('o')
-        return $evidence
-    }finally{if($null -ne $attempt){$attempt.Dispose()};Stop-PinnedChild $backend.Child}
+        $evidence.socketReadCompletedAt=[DateTimeOffset]::UtcNow.ToString('o')
+    }finally{
+        try{if($null -ne $attempt){$attempt.Dispose()}}
+        finally{
+            Stop-PinnedChild $backend.Child
+            if($null -ne $evidence){
+                if(-not $backend.Child.Process.HasExited -or -not $backend.Child.Logged){throw 'Loop attempt producer teardown is unverified.'}
+                $evidence.backendProducerStopVerified=$true
+                # EOF and the capture's error logger are asynchronous. The
+                # attempt ends after verified producer teardown, not at EOF.
+                $evidence.attemptEnded=[DateTimeOffset]::UtcNow.ToString('o')
+            }
+        }
+    }
+    return $evidence
 }
 function Complete-BackendLoopExemption($Evidence,$CaptureChild) {
     if($null -eq $Evidence -or $Evidence.status -cne 'PENDING-native-completion-log' -or
-        $Evidence.backendPid -le 0 -or $Evidence.pendingOwnerPid -ne $Evidence.backendPid -or $Evidence.backendIdentity.pid -ne $Evidence.backendPid -or
+        $Evidence.backendPid -le 0 -or $Evidence.pendingOwnerPid -ne $Evidence.backendPid -or $Evidence.backendIdentity.pid -ne $Evidence.backendPid -or -not $Evidence.backendProducerStopVerified -or
         $null -eq $Evidence.sourceIP -or $Evidence.sourcePort -lt 1024 -or $Evidence.sourcePort -gt 65535 -or
         $Evidence.destination -cne '203.0.113.8' -or $Evidence.destinationPort -ne $fixture.SocksPort -or
         $CaptureChild.Phase -cne 'capture-stop' -or -not $CaptureChild.Process.HasExited -or -not $CaptureChild.Logged -or
@@ -1806,8 +1818,9 @@ function Complete-BackendLoopExemption($Evidence,$CaptureChild) {
     if($stdoutItem.PSIsContainer -or $stdoutItem.Length -gt 262144){throw 'Loop rule stdout is not a bounded regular owned file.'}
     $start=[DateTimeOffset]::Parse($Evidence.attemptStarted,[Globalization.CultureInfo]::InvariantCulture)
     $end=[DateTimeOffset]::Parse($Evidence.attemptEnded,[Globalization.CultureInfo]::InvariantCulture)
+    $readCompleted=[DateTimeOffset]::Parse($Evidence.socketReadCompletedAt,[Globalization.CultureInfo]::InvariantCulture)
     $observed=[DateTimeOffset]::Parse($Evidence.pendingTupleObservedAt,[Globalization.CultureInfo]::InvariantCulture)
-    if($observed -lt $start -or $observed -gt $end -or $end -lt $start){throw 'Loop rule tuple observation escaped its current attempt.'}
+    if($observed -lt $start -or $observed -gt $readCompleted -or $readCompleted -gt $end -or $end -lt $start){throw 'Loop rule tuple/read/producer teardown escaped its current attempt.'}
     $prefix='[TCP] dial DIRECT (match ProcessPath/{0}) {1}:{2}(backend.exe) --> {3}:{4} error:'
     $expected=$prefix -f $script:backendExe,$Evidence.sourceIP,$Evidence.sourcePort,$Evidence.destination,$Evidence.destinationPort
     $expectedRedacted=$prefix -f $script:backendExe.Replace($lab,'<owned-lab>'),$Evidence.sourceIP,$Evidence.sourcePort,$Evidence.destination,$Evidence.destinationPort
