@@ -297,6 +297,7 @@ function Get-DriverPackageFingerprint($Package) {
             @($files | Where-Object { $_.file -like '*.inf' }).Count -lt 1) { return $null }
         $original = @($files | Where-Object { $_.file -ceq $Package.originalInfFile -and $_.file -like '*.inf' })
         if ($original.Count -ne 1 -or $original[0].sha256 -cne $Package.publishedInfSha256) { return $null }
+        $generatedInfCache = [IO.Path]::ChangeExtension($Package.originalInfFile, '.pnf')
         $seen = @{}; $normalized = @()
         foreach ($file in @($files | Sort-Object file)) {
             if ($file.file -cnotmatch '^[a-z0-9][a-z0-9._/-]{0,200}$' -or $file.file.Contains('..') -or $seen.ContainsKey($file.file) -or
@@ -305,8 +306,12 @@ function Get-DriverPackageFingerprint($Package) {
             $seen[$file.file] = $true
             if ($file.file -match '\.(cat|sys)$' -and ($file.signatureStatus -cne 'Valid' -or
                 $file.signerThumbprint -notmatch '^[a-fA-F0-9]{40}$' -or $file.signerSubject -notmatch 'Microsoft Windows Hardware Compatibility Publisher')) { return $null }
-            $normalized += [ordered]@{ file = $file.file; sizeBytes = $file.sizeBytes; sha256 = $file.sha256;
+            $record = [ordered]@{ file = $file.file; sizeBytes = $file.sizeBytes; sha256 = $file.sha256;
                 signatureStatus = $file.signatureStatus; signerThumbprint = $file.signerThumbprint; signerSubject = $file.signerSubject }
+            # SetupAPI may add the corresponding precompiled INF cache later.
+            # Keep validating/retaining that record, but only this exact cache
+            # name is excluded from signed driver payload identity.
+            if ($file.file -cne $generatedInfCache) { $normalized += $record }
         }
         return Get-TextSha ([ordered]@{ inf = $Package.infName.ToLowerInvariant(); provider = $Package.provider.ToLowerInvariant(); version = $Package.version;
             originalInfFile = $Package.originalInfFile; publishedInfSha256 = $Package.publishedInfSha256; files = $normalized } | ConvertTo-Json -Depth 10 -Compress)
