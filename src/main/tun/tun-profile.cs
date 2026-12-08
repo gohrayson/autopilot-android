@@ -207,10 +207,12 @@ namespace Autopilot.Tun {
         {"log-level", "warning"}, {"find-process-mode", "always"}, {"geo-auto-update", false},
         {"external-controller", "127.0.0.1:" + controllerPort.ToString(CultureInfo.InvariantCulture)}, {"secret", secret},
         {"profile", new Dictionary<string,object> {{"store-selected", false}}},
-        // Recover visible HTTP Host / TLS or QUIC SNI for domain rules when an
-        // application resolved its own address. This does not terminate TLS.
+        // Do not force sniffing over a known DNS mapping. Visible HTTP Host /
+        // TLS or QUIC SNI can still help unmapped flows; encrypted names and
+        // shared-address mappings do not provide exact website attribution.
+        // This does not terminate TLS.
         {"sniffer", new Dictionary<string,object> {
-          {"enable", true}, {"force-dns-mapping", true}, {"parse-pure-ip", true},
+          {"enable", true}, {"force-dns-mapping", false}, {"parse-pure-ip", true},
           {"sniff", new Dictionary<string,object> {
             {"HTTP", new Dictionary<string,object> {{"ports", new object[] {80, "8080-8880"}}, {"override-destination", false}}},
             {"TLS", new Dictionary<string,object> {{"ports", new[] {443, 8443}}, {"override-destination", false}}},
@@ -223,8 +225,12 @@ namespace Autopilot.Tun {
           {"dns-hijack", new[] {"any:53", "tcp://any:53"}},
           {"inet6-address", new[] {"fdfe:dcba:9876::1/126"}}
         }},
+        // Return real destination addresses so cached client answers remain
+        // usable if the capture process loses its in-memory hostname mapping.
+        // The native parser also derives the TUN adapter subnet from
+        // fake-ip-range in redir-host mode; it does not mint fake DNS answers.
         {"dns", new Dictionary<string,object> {
-          {"enable", true}, {"ipv6", false}, {"enhanced-mode", "fake-ip"},
+          {"enable", true}, {"ipv6", false}, {"enhanced-mode", "redir-host"},
           {"fake-ip-range", "198.19.0.1/16"}, {"nameserver", new[] {DohResolver}},
           {"proxy-server-nameserver", new[] {DohResolver}}
         }},

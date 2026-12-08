@@ -677,6 +677,13 @@ public sealed class RestrictedLaunchRecord {
     public bool FailureTerminationVerified;
     public string FailureCode;
     public Dictionary<string, object> DesktopProof;
+    public Dictionary<string, object> SuspendedTokenProof;
+    public string CommandKind;
+    public readonly List<Dictionary<string, object>> DebugEvents = new List<Dictionary<string, object>>();
+    public string DebugOutcome;
+    public bool DebugExitObserved;
+    public bool DebugForcedTermination;
+    public bool DebugCleanupVerified;
 }
 public static class RestrictedBackend {
     [StructLayout(LayoutKind.Sequential)] struct SidAndAttributes { public IntPtr Sid; public uint Attributes; }
@@ -705,6 +712,10 @@ public static class RestrictedBackend {
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr process, uint code);
     [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool WaitForDebugEventEx(IntPtr debugEvent, uint milliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool ContinueDebugEvent(uint pid, uint tid, uint status);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool DebugActiveProcessStop(uint pid);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern uint GetFinalPathNameByHandleW(IntPtr handle, StringBuilder path, uint capacity, uint flags);
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string text, uint revision, out IntPtr descriptor, out uint bytes);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr value);
     [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
@@ -746,6 +757,43 @@ public static class RestrictedBackend {
             }
             assigned = false; return 0;
         } finally { Marshal.FreeHGlobal(values); }
+    }
+    static Dictionary<string, object> DefaultDaclObservation(IntPtr token) {
+        int required; GetTokenInformation(token, 6, IntPtr.Zero, 0, out required);
+        if (required < IntPtr.Size || required > 65536) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_BOUND");
+        IntPtr bytes = Marshal.AllocHGlobal(required);
+        var result = new Dictionary<string, object> {{"currentUserAllow", false}, {"systemAllow", false}, {"administratorsAllow", false}, {"nullDacl", false}, {"denyPresence", false}};
+        try {
+            if (!GetTokenInformation(token, 6, bytes, required, out required)) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_QUERY_" + Marshal.GetLastWin32Error());
+            IntPtr acl = Marshal.ReadIntPtr(bytes);
+            if (acl == IntPtr.Zero) { result["nullDacl"] = true; return result; }
+            long offset = acl.ToInt64() - bytes.ToInt64();
+            if (offset < IntPtr.Size || offset + 8 > required) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_LAYOUT");
+            int size = (ushort)Marshal.ReadInt16(acl, 2), count = (ushort)Marshal.ReadInt16(acl, 4), at = 8;
+            if (size < 8 || offset + size > required || count > 4096) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_ACL_BOUND");
+            string current = UserSid(token);
+            for (int index = 0; index < count; index++) {
+                if (at + 4 > size) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_ACE_BOUND");
+                byte type = Marshal.ReadByte(acl, at), flags = Marshal.ReadByte(acl, at + 1); int length = (ushort)Marshal.ReadInt16(acl, at + 2);
+                if (length < 4 || at + length > size) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_ACE_LAYOUT");
+                if (type == 1 || type == 6) result["denyPresence"] = true;
+                if (type == 0) {
+                    if (length < 16) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_ALLOW_LAYOUT");
+                    uint mask = unchecked((uint)Marshal.ReadInt32(acl, at + 4)); var sid = new SecurityIdentifier(IntPtr.Add(acl, at + 8));
+                    if (sid.BinaryLength != length - 8) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_SID_BOUND");
+                    if (mask != 0 && (flags & 8) == 0) {
+                        if (sid.Value == current) result["currentUserAllow"] = true;
+                        else if (sid.Value == "S-1-5-18") result["systemAllow"] = true;
+                        else if (sid.Value == "S-1-5-32-544") result["administratorsAllow"] = true;
+                    }
+                }
+                at += length;
+            }
+            if (at > size) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_TRAILING");
+            // Presence observations only, not an effective-access calculation.
+            // No DACL content, SID list or security mutation is exposed.
+            return result;
+        } finally { Marshal.FreeHGlobal(bytes); }
     }
     sealed class ScopedSecurityPrivilege : IDisposable {
         readonly IntPtr token;
@@ -927,14 +975,96 @@ public static class RestrictedBackend {
             return new RestrictedOutputCapture(path, new FileStream(safeRead, FileAccess.Read, 4096, false));
         } catch { safeRead.Dispose(); throw; }
     }
+    static string DebugModuleName(IntPtr file) {
+        if (file == IntPtr.Zero || file == new IntPtr(-1)) return null;
+        var path = new StringBuilder(1024); uint length = GetFinalPathNameByHandleW(file, path, (uint)path.Capacity, 0);
+        if (length == 0 || length >= path.Capacity) return null;
+        string name = Path.GetFileName(path.ToString());
+        return System.Text.RegularExpressions.Regex.IsMatch(name, "^[A-Za-z0-9_.-]{1,128}$") ? name : null;
+    }
+    static void TraceOwnedVersionStartup(RestrictedLaunchRecord record, IntPtr process, uint creatingThread) {
+        if (IntPtr.Size != 8 || GetCurrentThreadId() != creatingThread) throw new IOException("OWNED_DEBUG_THREAD_OR_LAYOUT");
+        if (!GetProcessTimes(process, out long created, out long exited, out long kernel, out long user) || DateTime.FromFileTimeUtc(created) != record.Started) throw new IOException("OWNED_DEBUG_BIRTH_IDENTITY");
+        // x64 DEBUG_EVENT: three DWORDs, alignment padding, then a160-byte
+        // union. No target memory, stacks, exception arguments or debug-string
+        // payloads are read; loaded image handles yield only safe basenames.
+        IntPtr data = Marshal.AllocHGlobal(176); var watch = Stopwatch.StartNew();
+        bool initialBreakpointHandled = false, pending = false; uint pendingPid = 0, pendingTid = 0, pendingStatus = 0x10002;
+        int totalEvents = 0;
+        try {
+            while (watch.ElapsedMilliseconds < 10000 && totalEvents < 256) {
+                if (!record.DebugForcedTermination && (watch.ElapsedMilliseconds >= 8000 || record.DebugEvents.Count >= 128)) {
+                    record.DebugOutcome = record.DebugEvents.Count >= 128 ? "event-cap" : "deadline";
+                    if (!TerminateProcess(process, 0xff02) && WaitForSingleObject(process, 0) != 0) throw new IOException("OWNED_DEBUG_DEADLINE_TERMINATE_" + Marshal.GetLastWin32Error());
+                    record.DebugForcedTermination = true;
+                }
+                if (!WaitForDebugEventEx(data, 100)) {
+                    int code = Marshal.GetLastWin32Error();
+                    if (code == 0 || code == 121 || code == 258) continue;
+                    throw new IOException("OWNED_DEBUG_WAIT_" + code);
+                }
+                totalEvents++;
+                uint type = unchecked((uint)Marshal.ReadInt32(data)), pid = unchecked((uint)Marshal.ReadInt32(data, 4)), tid = unchecked((uint)Marshal.ReadInt32(data, 8));
+                if (pid != record.Pid || GetCurrentThreadId() != creatingThread) throw new IOException("OWNED_DEBUG_EVENT_IDENTITY");
+                pending = true; pendingPid = pid; pendingTid = tid; pendingStatus = 0x10002;
+                var item = new Dictionary<string, object> {{"event", type}, {"elapsedMs", watch.ElapsedMilliseconds}, {"ownPidVerified", true}};
+                IntPtr imageFile = IntPtr.Zero; bool exiting = false;
+                try {
+                    if (type == 3 || type == 6) {
+                        imageFile = Marshal.ReadIntPtr(data, 16); item["kind"] = type == 3 ? "create-process" : "load-dll";
+                        item["moduleBasename"] = DebugModuleName(imageFile);
+                    } else if (type == 1) {
+                        uint code = unchecked((uint)Marshal.ReadInt32(data, 16)); bool firstChance = Marshal.ReadInt32(data, 168) != 0;
+                        bool initial = !initialBreakpointHandled && firstChance && code == 0x80000003;
+                        if (initial) initialBreakpointHandled = true; else pendingStatus = 0x80010001;
+                        item["kind"] = "exception"; item["code"] = "0x" + code.ToString("X8"); item["firstChance"] = firstChance;
+                        item["handledInitialBreakpointOnly"] = initial; item["applicationExceptionPassedNotHandled"] = !initial;
+                    } else if (type == 5) {
+                        uint code = unchecked((uint)Marshal.ReadInt32(data, 16)); item["kind"] = "exit-process"; item["code"] = "0x" + code.ToString("X8");
+                        record.ExitCode = unchecked((int)code); exiting = true;
+                    } else if (type == 8) {
+                        item["kind"] = "debug-string-ignored"; item["payloadRead"] = false;
+                    } else if (type == 9) {
+                        item["kind"] = "rip"; item["errorCode"] = unchecked((uint)Marshal.ReadInt32(data, 16)); item["errorType"] = unchecked((uint)Marshal.ReadInt32(data, 20));
+                    } else if (type == 2 || type == 4 || type == 7) item["kind"] = type == 2 ? "create-thread" : type == 4 ? "exit-thread" : "unload-dll";
+                    else throw new IOException("OWNED_DEBUG_EVENT_KIND");
+                } finally { if (imageFile != IntPtr.Zero && imageFile != new IntPtr(-1)) CloseHandle(imageFile); }
+                if (record.DebugEvents.Count < 128) record.DebugEvents.Add(item);
+                if (!ContinueDebugEvent(pid, tid, pendingStatus)) throw new IOException("OWNED_DEBUG_CONTINUE_" + Marshal.GetLastWin32Error());
+                pending = false;
+                // Do not detach at the initial breakpoint: Windows reports it
+                // before DLL initialization. Continue through own exit/deadline.
+                if (exiting) { record.DebugExitObserved = true; record.DebugCleanupVerified = true; record.DebugOutcome = record.DebugOutcome ?? "own-exit"; break; }
+            }
+            if (!record.DebugExitObserved) record.DebugOutcome = record.DebugOutcome ?? "deadline";
+        } finally {
+            if (!record.DebugExitObserved) {
+                if (pending && pendingPid == record.Pid) ContinueDebugEvent(pendingPid, pendingTid, pendingStatus);
+                bool terminated = TerminateProcess(process, 0xff02) || WaitForSingleObject(process, 0) == 0;
+                record.DebugForcedTermination = true;
+                bool detached = DebugActiveProcessStop(unchecked((uint)record.Pid));
+                record.DebugCleanupVerified = terminated && (detached || WaitForSingleObject(process, 0) == 0) && WaitForSingleObject(process, 2000) == 0;
+            }
+            Marshal.FreeHGlobal(data);
+        }
+    }
     public static Process Start(string executable, string configuration, string directory, string stdoutPath = null, string stderrPath = null) {
+        return StartExact(executable, configuration, directory, stdoutPath, stderrPath, "core");
+    }
+    public static Process StartCanary(string directory) {
+        return StartExact(Path.Combine(Environment.SystemDirectory, "cmd.exe"), null, directory, null, null, "canary");
+    }
+    public static Process StartVersionProbe(string executable, string directory, bool debug) {
+        return StartExact(executable, null, directory, null, null, debug ? "version-debug" : "version");
+    }
+    static Process StartExact(string executable, string configuration, string directory, string stdoutPath, string stderrPath, string commandKind) {
         LastFailedLaunch = null;
-        if (executable.Contains("\"") || configuration.Contains("\"") || directory.Contains("\"")) throw new IOException("TRUSTED_BACKEND_PATH");
+        if (executable.Contains("\"") || (configuration != null && configuration.Contains("\"")) || directory.Contains("\"")) throw new IOException("TRUSTED_BACKEND_PATH");
         stdoutPath = OutputPath(stdoutPath, directory, "restricted-stdout.private"); stderrPath = OutputPath(stderrPath, directory, "restricted-stderr.private");
         IntPtr original = IntPtr.Zero, restricted = IntPtr.Zero, admin = IntPtr.Zero, label = IntPtr.Zero, environment = IntPtr.Zero;
         IntPtr stdoutWrite = IntPtr.Zero, stderrWrite = IntPtr.Zero, input = IntPtr.Zero, attributes = IntPtr.Zero, handleValues = IntPtr.Zero;
         bool attributesInitialized = false; ProcessInformation result = new ProcessInformation();
-        var record = new RestrictedLaunchRecord { Executable = Path.GetFullPath(executable), Stage = "restricted-token" };
+        var record = new RestrictedLaunchRecord { Executable = Path.GetFullPath(executable), Stage = "restricted-token", CommandKind = commandKind };
         try {
             if (!OpenProcessToken(Process.GetCurrentProcess().Handle, 0x1ff, out original)) throw new IOException("OPEN_PARENT_TOKEN_" + Marshal.GetLastWin32Error());
             admin = Sid("S-1-5-32-544"); if (!CreateRestrictedToken(original, 1, 1, new[] { new SidAndAttributes { Sid = admin, Attributes = 0 } }, 0, IntPtr.Zero, 0, IntPtr.Zero, out restricted)) throw new IOException("RESTRICT_TOKEN_" + Marshal.GetLastWin32Error());
@@ -961,11 +1091,12 @@ public static class RestrictedBackend {
             Marshal.Copy(new[] { input, stdoutWrite, stderrWrite }, 0, handleValues, 3);
             if (!UpdateProcThreadAttribute(attributes, 0, new IntPtr(0x20002), handleValues, new IntPtr(IntPtr.Size * 3), IntPtr.Zero, IntPtr.Zero)) throw new IOException("OWNED_HANDLE_LIST_UPDATE_" + Marshal.GetLastWin32Error());
             var startup = new StartupEx { Startup = new Startup { cb = Marshal.SizeOf<StartupEx>(), flags = 0x100, desktop = ownedDesktopName, input = input, output = stdoutWrite, error = stderrWrite }, Attributes = attributes };
-            string command = "\"" + executable + "\" -d \"" + directory + "\" -f \"" + configuration + "\"";
+            string command = "\"" + executable + "\"" + (commandKind == "canary" ? " /d /q /c exit 0" : commandKind.StartsWith("version", StringComparison.Ordinal) ? " -d \"" + directory + "\" -v" : " -d \"" + directory + "\" -f \"" + configuration + "\"");
             record.Stage = "create-restricted-suspended";
             // Explicit HANDLE_LIST plus bInheritHandles=true restrict inheritance
             // to owned stdout/stderr and fixed NUL input. No generic fallback.
-            if (!CreateProcessAsUserW(restricted, executable, new StringBuilder(command), IntPtr.Zero, IntPtr.Zero, true, 0x08080404, environment, directory, ref startup, out result)) throw new IOException("RESTRICTED_CHILD_START_" + Marshal.GetLastWin32Error());
+            uint creatingThread = GetCurrentThreadId();
+            if (!CreateProcessAsUserW(restricted, executable, new StringBuilder(command), IntPtr.Zero, IntPtr.Zero, true, 0x08080404u | (commandKind == "version-debug" ? 2u : 0u), environment, directory, ref startup, out result)) throw new IOException("RESTRICTED_CHILD_START_" + Marshal.GetLastWin32Error());
             record.Pid = result.pid; record.ExplicitHandleList = true;
             // Register the exact kernel-created PID/path before any process or
             // token inspection. A pre-resume failure terminates only this handle.
@@ -975,8 +1106,12 @@ public static class RestrictedBackend {
             record.Started = DateTime.FromFileTimeUtc(created); record.Stage = "suspended-identity";
             var process = Process.GetProcessById(result.pid); IntPtr handle = process.Handle; DateTime cachedStarted = process.StartTime.ToUniversalTime();
             if (Math.Abs((cachedStarted - record.Started).TotalMilliseconds) > 1) throw new IOException("OWNED_LAUNCH_BIRTH_MISMATCH");
-            record.Process = process; record.SuspendedIdentityRecorded = true; record.Stage = "resume-owned-child";
+            record.Process = process; record.SuspendedIdentityRecorded = true; record.Stage = "suspended-token-inspection";
+            record.SuspendedTokenProof = Token(process);
+            if (!(bool)record.SuspendedTokenProof["isRestrictedMedium"]) throw new IOException("OWNED_SUSPENDED_TOKEN_UNVERIFIED");
+            record.Stage = "resume-owned-child";
             if (ResumeThread(result.thread) == UInt32.MaxValue) throw new IOException("OWNED_LAUNCH_RESUME_" + Marshal.GetLastWin32Error());
+            if (commandKind == "version-debug") { record.Stage = "owned-version-debug-loop"; TraceOwnedVersionStartup(record, result.process, creatingThread); }
             record.Stage = "launched"; return process;
         } catch (Exception error) {
             LastFailedLaunch = record;
@@ -1026,7 +1161,7 @@ public static class RestrictedBackend {
                 if (!LookupPrivilegeValueW(null, "SeSecurityPrivilege", out PrivilegeLuid securityLuid)) throw new IOException("READ_CHILD_SECURITY_PRIVILEGE_LOOKUP_" + Marshal.GetLastWin32Error());
                 uint securityAttributes = PrivilegeAttributes(token, securityLuid, out bool securityAssigned);
                 bool securityEnabled = securityAssigned && (securityAttributes & 2) != 0;
-                return new Dictionary<string, object> { { "isAdministrator", admin }, { "integrityRid", rid }, { "tokenHasRestrictions", hasRestrictions }, { "securityPrivilegeEnabled", securityEnabled }, { "isRestrictedMedium", hasRestrictions && !admin && rid <= 8192 && !securityEnabled } };
+                return new Dictionary<string, object> { { "isAdministrator", admin }, { "integrityRid", rid }, { "tokenHasRestrictions", hasRestrictions }, { "securityPrivilegeEnabled", securityEnabled }, { "tokenDefaultDacl", DefaultDaclObservation(token) }, { "isRestrictedMedium", hasRestrictions && !admin && rid <= 8192 && !securityEnabled } };
             } finally { Marshal.FreeHGlobal(data); }
         } finally { CloseHandle(token); }
     }
@@ -1112,7 +1247,14 @@ function Save-ChildDiagnostics($Child) {
     if($null -ne $process -and $process.HasExited){$diagnostic.exitCode=[int]$process.ExitCode}
     elseif($null -ne $Child.RestrictedLaunch -and $null -ne $Child.RestrictedLaunch.ExitCode){$diagnostic.exitCode=[int]$Child.RestrictedLaunch.ExitCode}
     if($null -ne $diagnostic.exitCode){$diagnostic.exitCodeHex='0x'+[BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$diagnostic.exitCode),0).ToString('X8')}
-    if($Child.LabTerminated){$diagnostic.termination='owned-lab-termination'}elseif($exited){$diagnostic.termination='exited'}
+    if($Child.LabTerminated){$diagnostic.termination='owned-lab-termination'}elseif($null -ne $Child.RestrictedLaunch -and $Child.RestrictedLaunch.DebugForcedTermination){$diagnostic.termination='owned-debug-deadline-termination'}elseif($exited){$diagnostic.termination='exited'}
+    if($null -ne $Child.RestrictedLaunch){
+        $diagnostic['commandKind']=$Child.RestrictedLaunch.CommandKind
+        $diagnostic['suspendedTokenProof']=$Child.RestrictedLaunch.SuspendedTokenProof
+        if($Child.RestrictedLaunch.CommandKind -ceq 'version-debug'){
+            $diagnostic['startupDebug']=[ordered]@{outcome=$Child.RestrictedLaunch.DebugOutcome;ownExitObserved=$Child.RestrictedLaunch.DebugExitObserved;cleanupVerified=$Child.RestrictedLaunch.DebugCleanupVerified;forcedTermination=$Child.RestrictedLaunch.DebugForcedTermination;events=$Child.RestrictedLaunch.DebugEvents.ToArray();targetMemoryRead=$false;debugStringPayloadRead=$false;providerConfigurationLoaded=$false;debuggerChangesLabeled=$true}
+        }
+    }
     $texts=@()
     foreach($name in @('stdout','stderr')){
         $text='';$observed=0L;$stored=0;$truncated=$false;$drained=$true;$captureFailure=$null
@@ -1152,12 +1294,48 @@ function Stop-PinnedChild($Child) {
         if ($null -eq $identity -or $identity.ParentProcessId -ne $PID -or
             -not [string]::Equals($identity.ExecutablePath, $Child.Executable, [StringComparison]::OrdinalIgnoreCase) -or
             [Math]::Abs(($identity.CreationDate.ToUniversalTime() - $Child.Started).TotalSeconds) -gt 2 -or
-            (Get-Sha $Child.Executable) -cne $pins.exeSha256) { throw 'Owned-child identity changed; termination refused.' }
+            $Child.Diagnostic.imageSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+            (Get-FileHash -LiteralPath $Child.Executable -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Child.Diagnostic.imageSha256) { throw 'Owned-child identity changed; termination refused.' }
         $Child.LabTerminated=$true;$process.Kill($false)
         if (-not $process.WaitForExit(10000)) { throw 'Owned native child did not terminate.' }
     }
     if (-not $Child.Logged) { Save-ChildDiagnostics $Child }
     if($null -eq $process -and $null -ne $Child.RestrictedLaunch -and -not $Child.RestrictedLaunch.FailureTerminationVerified){throw 'Exact suspended child cleanup is unverified.'}
+}
+function Probe-RestrictedLoader {
+    $rows=@()
+    foreach($kind in @('canary','version','version-debug')){
+        $phase="loader-$kind";$directory=New-OwnedDirectory $phase
+        $executable=if($kind -ceq 'canary'){Join-Path ([Environment]::SystemDirectory) 'cmd.exe'}else{$script:backendExe}
+        $hash=(Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash.ToLowerInvariant()
+        $provenance=if($kind -ceq 'canary'){
+            $signature=Get-AuthenticodeSignature -LiteralPath $executable
+            if($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Windows'){throw 'Known system canary signature is unverified.'}
+            [ordered]@{kind='fixed-system-cmd-exit-zero';sha256=$hash;signatureStatus=[string]$signature.Status;signerThumbprint=$signature.SignerCertificate.Thumbprint;arbitraryCommandAccepted=$false}
+        }else{
+            if($hash -cne $pins.exeSha256){throw 'Pinned native version probe bytes changed.'}
+            [ordered]@{kind='pinned-native-version-only';sha256=$hash;providerConfigurationLoaded=$false;networkOrTunRequested=$false}
+        }
+        $process=$null;$launch=$null;$launchError=$null
+        try{
+            $process=if($kind -ceq 'canary'){[RestrictedBackend]::StartCanary($directory)}else{[RestrictedBackend]::StartVersionProbe($executable,$directory,($kind -ceq 'version-debug'))}
+            $launch=[RestrictedBackend]::Launch($process.Id)
+        }catch{$launchError=$_;$launch=[RestrictedBackend]::LastFailedLaunch;if($null -eq $launch){throw};$process=$launch.Process}
+        $started=if($launch.Started -ne [DateTime]::MinValue){$launch.Started}else{$null}
+        $diagnostic=[ordered]@{phase=$phase;pid=$launch.Pid;startedAt=if($null -ne $started){$started.ToString('o')}else{$null};imageSha256=$hash;restricted=$true;stage='loader-probe';exitCode=$null;exitCodeHex=$null;termination='not-observed';stdout=$null;stderr=$null;provenance=$provenance;ownedNoninteractiveDesktop=$launch.DesktopProof;suspendedIdentityRecorded=$launch.SuspendedIdentityRecorded;explicitOwnedHandleList=$launch.ExplicitHandleList}
+        $child=[pscustomobject]@{Process=$process;Pid=$launch.Pid;Phase=$phase;Executable=[IO.Path]::GetFullPath($executable);Started=$started;Stdout=$null;Stderr=$null;Logged=$false;Restricted=$true;PrivateControllerSecret='';RestrictedLaunch=$launch;StartupStage='loader-probe';Diagnostic=$diagnostic;LabTerminated=$false}
+        $ownedChildren.Add($child);$receipt.children+=$diagnostic
+        $row=[ordered]@{kind=$kind;phase=$phase;status='FAILED';exitCodeHex=$null;tokenObservedWhileSuspended=($null -ne $launch.SuspendedTokenProof -and $launch.SuspendedIdentityRecorded);nativeCoreComparedWithoutDebuggerFirst=($kind -ceq 'version-debug');providerConfigurationLoaded=$false;networkOrTunRequested=$false;failureCode=$null}
+        if($null -ne $launchError){$child.StartupStage=$launch.Stage;$row.failureCode=$launch.FailureCode;$diagnostic['launchFailureCode']=$launch.FailureCode;$diagnostic['launchFailureTerminationVerified']=$launch.FailureTerminationVerified}
+        elseif($null -eq $launch.SuspendedTokenProof -or -not $launch.SuspendedTokenProof.isRestrictedMedium){$child.StartupStage='loader-probe-token-unverified';$row.failureCode='OWNED_LOADER_PROBE_TOKEN_UNVERIFIED'}
+        elseif(-not $process.WaitForExit(5000)){$child.StartupStage='loader-probe-deadline';$row.failureCode='OWNED_LOADER_PROBE_DEADLINE'}
+        else{$child.StartupStage='loader-probe-exited';if($process.ExitCode -eq 0 -and ($kind -cne 'version-debug' -or ($launch.DebugExitObserved -and $launch.DebugCleanupVerified -and -not $launch.DebugForcedTermination))){$row.status='PASS'}}
+        Stop-PinnedChild $child;$row.exitCodeHex=$child.Diagnostic.exitCodeHex
+        $rows+=$row
+    }
+    $comparison=[ordered]@{status=if(@($rows|Where-Object status -ne 'PASS').Count){'FAILED'}else{'PASS'};probes=$rows;sameRestrictedHelper=$true;desktopChangesIntroduced=$false;debuggerDifferencesAreDiagnosticOnly=$true;staticImportsIdentifyFailure=$false;rootCause='unverified-pending-own-process-evidence'}
+    $receipt.restrictedLoaderPreflight=$comparison;Write-Json 'restricted-loader-preflight.json' $comparison
+    if($comparison.status -cne 'PASS'){throw 'Restricted loader preflight failed; inspect owned canary/version/debug child diagnostics before attributing loader cause.'}
 }
 function Invoke-NativeApi([int]$Port, [string]$Secret, [string]$Method, [string]$Resource, [string]$Body = '') {
     if ($Port -lt 1024 -or $Port -gt 65535 -or $Resource -cnotmatch '^/(?:version|configs(?:\?force=true)?|connections|proxies(?:/AP-BACKEND)?)$') { throw 'Fixture controller operation rejected.' }
@@ -1377,6 +1555,9 @@ try {
     # backend token disables administrator-group privilege and uses medium IL.
     $acl=Get-Acl -LiteralPath $lab;$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'));Set-Acl -LiteralPath $lab -AclObject $acl
+    # Harmless fixed canary, then normal native -v before the debugger comparison.
+    # These run before any CA, provider config, controller or TUN is requested.
+    Probe-RestrictedLoader
     $workspace=[IO.Path]::GetFullPath($env:GITHUB_WORKSPACE)
     $script:contractFile=Join-Path $workspace 'src/shared/windows-tun-contract.json';$script:productFile=Join-Path $workspace 'android/app/src/main/assets/product-contract.json'
     $compilerFile=Join-Path $workspace 'src/main/tun/tun-profile.cs';$primitivesFile=Join-Path $workspace 'src/main/tun/broker-primitives.cs'

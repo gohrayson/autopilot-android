@@ -47,6 +47,22 @@ backend PID and birth time has disappeared, without killing a reused PID. The
 owned noninteractive desktop proof is recorded; its handles close only after the
 tracked parent launcher and all retained ordinary children are observed exited.
 
+CA key/request/signing, trust-store insertion, loopback listener construction and
+parent configuration writing have distinct failure stages. Failure receipts keep
+at most six redacted exception frames with signed/hex HResult and native/socket
+codes, capped messages and a source line. They never retain raw stack traces,
+exception Data, target objects, keys, tokens or absolute source paths. Synthetic
+exception diagnostics can be checked without creating certificates or sockets:
+
+```powershell
+.\scripts\tun-service-acceptance\verify-exception-diagnostics.ps1
+```
+
+The domain probe also verifies a real owned DoH A answer and its actual remote
+address. Crash-generation probes reuse that retained literal address through a
+fresh capture without an application DNS lookup; this is an OS socket test and
+does not claim Chrome-specific cache behavior.
+
 Local preparation validation, without runtime activation:
 
 ```powershell
