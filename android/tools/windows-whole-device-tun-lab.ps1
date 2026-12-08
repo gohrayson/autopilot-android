@@ -344,7 +344,7 @@ function Resolve-OwnedDriverProof([string]$Phase, [string]$PnpDeviceId, [object[
             pnpInstanceId = $Binding.InstanceId; infName = $Binding.InfName; proofMethod = 'exact-WMI-plus-current-PnP-signed-package'; packageProof = $Package }
     }
     if ($Phase -ceq 'crash' -and $null -ne $PreviousProof) {
-        if (-not (Test-SignedPackageContinuity $Binding $Package $PreviousProof)) { throw 'Current exact PnP instance did not bind the unchanged signed Stop driver package.' }
+        if (-not (Test-SignedPackageContinuity $Binding $Package $PreviousProof)) { return $null }
         return [ordered]@{ signed = $true; signer = $PreviousProof.signedDriver.Signer; version = $Binding.Version; provider = $Binding.Provider;
             pnpInstanceId = $Binding.InstanceId; infName = $Binding.InfName; proofMethod = 'exact-current-PnP-plus-unchanged-signed-Stop-package';
             priorSignedPnpInstanceId = $PreviousProof.binding.InstanceId; currentWmiRows = 0; packageProof = $Package }
