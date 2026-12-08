@@ -14,14 +14,25 @@ if (-not [Environment]::Is64BitProcess -or $PSVersionTable.PSVersion -lt [Versio
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Hosted runner is not administrator; driver gate failed.' }
 
-# Pins come from SPEC.md F12 and src/main/mihomo-manifest.json. ZIP hash is the
-# upstream v1.19.32 release asset digest, NOT the digest of the extracted EXE.
+# Exact released 0.5.8 custom core, from one successful hosted native build.
+# The Actions ZIP digest pins the complete bundle, independently of the EXE.
 $pins = [ordered]@{
-    version = 'v1.19.32'
-    coreUrl = 'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.32/mihomo-windows-amd64-v3-v1.19.32.zip'
-    archiveSha256 = '657b43fcc8dd2bdb373e2e5d04f7047e65412f822090199e5de595a2f7f0e28b'
-    exeSha256 = '38a73d4298b2fc44524c4c50a666339046fa919ee94d57269921de7f13ca1820'
-    exeSize = 61219840
+    nativeBundleAppVersion = '0.5.8'
+    version = 'v1.19.32-autopilot-fragment.1'
+    upstreamCommit = '88dcbf7f1614a67c3b36b848ee3592dfa92ada36'
+    wrapperCommit = '5acd6a9ebf7946e18c8f0feaf8302fedf4ebb17d'
+    capability = 'tcp-write-fragment-v1'
+    nativeRunId = 47842805128
+    nativeRunAttempt = 1
+    nativeHeadSha = 'da1211d759dca248f29a431e748b181eb8805a0d'
+    nativeWorkflow = '.github/workflows/build-fragment-core.yml'
+    nativeArtifactId = 16070922054
+    nativeArtifactName = 'autopilot-fragment-core-47842805128-1'
+    nativeArchiveSha256 = 'b0205cb0a29ec7ec027d5a5ea234e200b66690bcff0de79747b4163bab73ad82'
+    nativeArchiveSize = 70482894
+    exeFile = 'mihomo-autopilot-fragment.1-windows-amd64.exe'
+    exeSha256 = 'b5c5fe6acefc43e5fdd057ad7a3640e746c638ea0f659ca014b4c9996067ebbf'
+    exeSize = 60469248
     wintunUrl = 'https://www.wintun.net/builds/wintun-0.14.1.zip'
     wintunArchiveSha256 = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
 }
@@ -63,11 +74,127 @@ function Receive-PinnedArchive([string]$Url, [string]$Target, [string]$Sha) {
     Invoke-WebRequest -Uri $Url -OutFile $targetPath -ConnectionTimeoutSeconds 20 -OperationTimeoutSeconds 120 -MaximumRetryCount 2
     if ((Get-Sha $targetPath) -cne $Sha) { throw "Downloaded archive hash mismatch: $([IO.Path]::GetFileName($Target))" }
 }
-function Expand-OnlyEntry([string]$Archive, [string]$EntryName, [string]$Target) {
+function Assert-NativeLabMetadata($Pins, $Manifest, $Patch, $Source, $Product) {
+    if ($Manifest.schemaVersion -ne 1 -or $Patch.schemaVersion -ne 1 -or $Source.schemaVersion -ne 1 -or
+        $Product.productVersion -cnotmatch '^\d+\.\d+\.\d+$' -or $Manifest.version -cne $Pins.version -or
+        $Patch.version -cne $Pins.version -or $Source.version -cne $Pins.version -or
+        $Manifest.upstreamCommit -cne $Pins.upstreamCommit -or $Patch.upstream.commit -cne $Pins.upstreamCommit -or
+        $Source.upstream.commit -cne $Pins.upstreamCommit -or $Manifest.wrapperCommit -cne $Pins.wrapperCommit -or
+        $Patch.wrapper.commit -cne $Pins.wrapperCommit -or @($Manifest.capabilities).Count -ne 1 -or
+        @($Patch.capabilities).Count -ne 1 -or $Manifest.capabilities[0] -cne $Pins.capability -or
+        $Patch.capabilities[0] -cne $Pins.capability -or $Manifest.windows.file -cne $Pins.exeFile -or
+        $Manifest.windows.sha256 -cne $Pins.exeSha256 -or $Manifest.windows.sizeBytes -ne $Pins.exeSize) {
+        throw 'Canonical native manifest, patch, provenance, source app metadata or fixed Windows pin differs.'
+    }
+}
+function Assert-NativeArtifactProvenance($Pins, $Run, $Artifact) {
+    if ($Run.id -ne $Pins.nativeRunId -or $Run.run_attempt -ne $Pins.nativeRunAttempt -or
+        $Run.status -cne 'completed' -or $Run.conclusion -cne 'success' -or $Run.event -cne 'workflow_dispatch' -or
+        $Run.repository.full_name -cne 'gohrayson/autopilot-android' -or $Run.head_repository.full_name -cne 'gohrayson/autopilot-android' -or
+        $Run.repository.private -cne $false -or $Run.head_sha -cne $Pins.nativeHeadSha -or $Run.path -cne $Pins.nativeWorkflow -or
+        $Artifact.id -ne $Pins.nativeArtifactId -or $Artifact.name -cne $Pins.nativeArtifactName -or $Artifact.expired -cne $false -or
+        $Artifact.size_in_bytes -ne $Pins.nativeArchiveSize -or $Artifact.digest -cne ('sha256:' + $Pins.nativeArchiveSha256) -or
+        $Artifact.workflow_run.id -ne $Pins.nativeRunId -or $Artifact.workflow_run.head_sha -cne $Pins.nativeHeadSha -or
+        $Artifact.workflow_run.repository_id -ne $Run.repository.id -or $Artifact.workflow_run.head_repository_id -ne $Run.repository.id) {
+        throw 'Pinned hosted native run/artifact provenance differs; no executable will be used.'
+    }
+}
+function Receive-HostedNativeCore([string]$CoreTarget) {
+    $workspace = [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE)
+    if (-not [string]::Equals([IO.Path]::GetFullPath($PSCommandPath), (Join-Path $workspace 'android/tools/windows-tun-lab.ps1'), [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Only the canonical android/tools/windows-tun-lab.ps1 may run.'
+    }
+    $metadata = @{}
+    foreach ($entry in @{ manifest = 'android/native/artifact-manifest.json'; patch = 'android/native/mihomo-patch.json';
+        source = 'android/native/source-provenance.json'; product = 'android/app/src/main/assets/product-contract.json' }.GetEnumerator()) {
+        $file = [IO.Path]::GetFullPath((Join-Path $workspace $entry.Value))
+        Assert-NoReparse ([IO.Path]::GetDirectoryName($file))
+        $info = Get-Item -LiteralPath $file
+        if ($info.PSIsContainer -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $info.Length -gt 1MB) { throw 'Canonical metadata must be regular bounded files.' }
+        $metadata[$entry.Key] = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+    }
+    Assert-NativeLabMetadata $pins $metadata.manifest $metadata.patch $metadata.source $metadata.product
+    if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN)) { throw 'Read-only GitHub Actions token is required for the fixed native artifact.' }
+    $handler = [Net.Http.HttpClientHandler]::new(); $handler.AllowAutoRedirect = $false
+    $client = [Net.Http.HttpClient]::new($handler); $client.Timeout = [TimeSpan]::FromSeconds(150)
+    $base = 'https://api.github.com/repos/gohrayson/autopilot-android'
+    $inputStage = 'run-and-artifact-metadata'
+    try {
+        function Read-NativeApi([string]$Suffix) {
+            $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, $base + $Suffix)
+            try {
+                $request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $env:GH_TOKEN)
+                $null = $request.Headers.TryAddWithoutValidation('User-Agent', 'Autopilot-scoped-TUN-lab')
+                $null = $request.Headers.TryAddWithoutValidation('Accept', 'application/vnd.github+json')
+                $response = $client.SendAsync($request).GetAwaiter().GetResult()
+                try {
+                    if ([int]$response.StatusCode -ne 200) { throw 'Native artifact metadata request failed.' }
+                    $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    if ([Text.Encoding]::UTF8.GetByteCount($text) -gt 1MB) { throw 'Native artifact metadata exceeded bound.' }
+                    return $text | ConvertFrom-Json
+                } finally { $response.Dispose() }
+            } finally { $request.Dispose() }
+        }
+        $run = Read-NativeApi "/actions/runs/$($pins.nativeRunId)"
+        $artifact = Read-NativeApi "/actions/artifacts/$($pins.nativeArtifactId)"
+        $inputStage = 'immutable-provenance'
+        Assert-NativeArtifactProvenance $pins $run $artifact
+        $inputStage = 'trusted-artifact-redirect'
+        $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Get, "$base/actions/artifacts/$($pins.nativeArtifactId)/zip")
+        try {
+            $request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $env:GH_TOKEN)
+            $null = $request.Headers.TryAddWithoutValidation('User-Agent', 'Autopilot-scoped-TUN-lab')
+            $response = $client.SendAsync($request).GetAwaiter().GetResult()
+            try {
+                if ([int]$response.StatusCode -ne 302) { throw 'Native artifact download must return its signed CDN redirect.' }
+                $location = $response.Headers.Location
+                if (-not $location.IsAbsoluteUri -or $location.Scheme -cne 'https' -or $location.UserInfo -or -not $location.IsDefaultPort -or
+                    -not ($location.Host.EndsWith('.blob.core.windows.net') -or $location.Host.EndsWith('.actions.githubusercontent.com'))) {
+                    throw 'Untrusted native artifact download redirect.'
+                }
+            } finally { $response.Dispose() }
+        } finally { $request.Dispose() }
+        # A new unauthenticated request prevents forwarding the Actions token.
+        $inputStage = 'bounded-artifact-download'
+        $download = $client.GetAsync($location, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        try {
+            if ([int]$download.StatusCode -ne 200) { throw 'Pinned native artifact download failed.' }
+            $archive = Assert-LabPath (Join-Path $lab 'hosted-native-input.zip')
+            $stream = $download.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+            $output = [IO.File]::Open($archive, [IO.FileMode]::CreateNew)
+            $deadline = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(120))
+            try {
+                $buffer = [byte[]]::new(65536); $size = 0
+                while (($read = $stream.ReadAsync($buffer, 0, $buffer.Length, $deadline.Token).GetAwaiter().GetResult()) -gt 0) {
+                    $size += $read
+                    if ($size -gt $pins.nativeArchiveSize) { throw 'Native artifact exceeded exact pinned size.' }
+                    $output.Write($buffer, 0, $read)
+                }
+            } finally { $deadline.Dispose(); $output.Dispose(); $stream.Dispose() }
+            $inputStage = 'exact-artifact-zip-hash'
+            if ($size -ne $pins.nativeArchiveSize -or (Get-Sha $archive) -cne $pins.nativeArchiveSha256) { throw 'Native artifact ZIP digest/size mismatch.' }
+        } finally { $download.Dispose() }
+        $inputStage = 'canonical-windows-executable'
+        Expand-OnlyEntry $archive ('artifacts/' + $pins.exeFile) $CoreTarget $pins.exeSize
+        if ((Get-Sha $CoreTarget) -cne $pins.exeSha256 -or (Get-Item -LiteralPath $CoreTarget).Length -ne $pins.exeSize) { throw 'Hosted core differs from the canonical current Windows pin.' }
+        $proof = [ordered]@{ repository = 'gohrayson/autopilot-android'; runId = $run.id; runAttempt = $run.run_attempt; headSha = $run.head_sha;
+            workflow = $run.path; artifactId = $artifact.id; artifactName = $artifact.name; artifactDigest = $artifact.digest;
+            artifactSize = $size; canonicalManifestMatched = $true; patchAndSourceProvenanceMatched = $true;
+            nativeBundleAppVersion = $pins.nativeBundleAppVersion; testedAppSourceVersion = $metadata.product.productVersion;
+            coreFile = $pins.exeFile; coreSha256 = $pins.exeSha256; coreSize = $pins.exeSize }
+        Write-Json 'native-input-provenance.json' $proof
+        return $proof
+    } catch {
+        # Never retain an authenticated response, bearer header or signed CDN URL.
+        throw "Pinned hosted native input failed at $inputStage; no token or download URL retained."
+    } finally { $client.Dispose(); $handler.Dispose() }
+}
+function Expand-OnlyEntry([string]$Archive, [string]$EntryName, [string]$Target, [long]$ExpectedSize = 0) {
     $zip = [IO.Compression.ZipFile]::OpenRead((Assert-LabPath $Archive))
     try {
         $entries = @($zip.Entries | Where-Object { $_.FullName -ceq $EntryName })
         if ($entries.Count -ne 1) { throw "Expected one pinned archive entry: $EntryName" }
+        if ($ExpectedSize -gt 0 -and $entries[0].Length -ne $ExpectedSize) { throw 'Pinned archive entry uncompressed size differs.' }
         $targetPath = Assert-LabPath $Target
         [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $targetPath, $false)
     } finally { $zip.Dispose() }
@@ -83,6 +210,7 @@ function Wait-Gate([string]$Label, [scriptblock]$Check, [int]$Seconds = 20) {
 
 $receipt = [ordered]@{
     schema = 1; status = 'FAILED'; scope = 'reserved-prefix Windows TUN fixture only'; pins = $pins
+    nativeStack = 'mips'
     runId = $env:GITHUB_RUN_ID; runAttempt = $env:GITHUB_RUN_ATTEMPT; commit = $env:GITHUB_SHA
     runnerImage = $env:ImageOS; runnerImageVersion = $env:ImageVersion; startedAt = [DateTime]::UtcNow.ToString('o')
     defaultRouteCoverage = $false; hostDnsConfigurationCoverage = $false; productionBrokerCoverage = $false
@@ -95,6 +223,7 @@ $fixture = $null
 $api = $null
 $baseline = $null
 $failure = $null
+$signedPackageProof = $null
 
 function Get-HostInvariant {
     # Compare in memory. Never upload global routes, NIC names, IPs or DNS servers.
@@ -117,6 +246,7 @@ function Start-OwnedCore([string]$Phase, [string]$ConfigPath) {
     foreach ($arg in @('-d', $lab, '-f', (Assert-LabPath $ConfigPath))) { $null = $psi.ArgumentList.Add($arg) }
     # Child-only switch exercises IPv6 inside the fixture even if the hosted NIC has no global IPv6.
     $psi.Environment['SKIP_SYSTEM_IPV6_CHECK'] = '1'
+    $null = $psi.Environment.Remove('GH_TOKEN'); $null = $psi.Environment.Remove('GITHUB_TOKEN')
     $process = [Diagnostics.Process]::new(); $process.StartInfo = $psi
     if (-not $process.Start()) { throw 'Native process did not start.' }
     $child = [pscustomobject]@{ Process = $process; Phase = $Phase; Started = $process.StartTime.ToUniversalTime();
@@ -153,13 +283,211 @@ function Invoke-CoreApi([string]$Method, [string]$Resource, [string]$Body = '') 
 function Get-OwnedAdapter([string]$Name) {
     return ,@(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -ceq $Name })
 }
+function Initialize-LabWindowsModules {
+    $groups = [ordered]@{
+        NetAdapter = @('Get-NetAdapter')
+        NetTCPIP = @('Get-NetRoute', 'Get-NetIPAddress', 'New-NetRoute', 'Remove-NetRoute', 'Find-NetRoute')
+        DnsClient = @('Get-DnsClientServerAddress')
+        PnpDevice = @('Get-PnpDevice', 'Get-PnpDeviceProperty')
+        Dism = @('Get-WindowsDriver')
+    }
+    $providers = @()
+    foreach ($entry in $groups.GetEnumerator()) {
+        $missing = @($entry.Value | Where-Object { $null -eq (Get-Command -Name $_ -ErrorAction SilentlyContinue) })
+        if ($missing.Count) { Import-Module -Name $entry.Key -UseWindowsPowerShell -Global -ErrorAction Stop }
+        foreach ($name in $entry.Value) {
+            $command = Get-Command -Name $name -ErrorAction SilentlyContinue
+            if ($null -eq $command) { throw "Required hosted Windows command unavailable: $name" }
+            $providers += [ordered]@{ command = $name; source = $command.Source; type = [string]$command.CommandType }
+        }
+    }
+    return ,$providers
+}
 function Test-OwnedSignedDriver([string]$PnpDeviceId, [object[]]$Rows) {
     if ([string]::IsNullOrWhiteSpace($PnpDeviceId)) { return $false }
     # Windows/WMI device identifiers are full strings with case-insensitive
     # equality. The GUID and every separator still have to match; no prefix or
     # substring match is accepted. WMI may uppercase the adapter's "Wintun".
     $matches = @($Rows | Where-Object { [string]::Equals([string]$_.DeviceID, $PnpDeviceId, [StringComparison]::OrdinalIgnoreCase) })
-    return $matches.Count -eq 1 -and $matches[0].IsSigned -and $matches[0].DriverProviderName -match 'WireGuard'
+    return $matches.Count -eq 1 -and $matches[0].IsSigned -is [bool] -and $matches[0].IsSigned -and $matches[0].DriverProviderName -ieq 'WireGuard LLC'
+}
+function Get-PnpRowIdentity($Row) {
+    $values = @()
+    foreach ($key in @('InstanceId', 'DeviceID', 'Device')) {
+        $property = $Row.PSObject.Properties[$key]
+        if ($null -ne $property -and $property.Value -is [string]) { $values += $property.Value }
+    }
+    if ($values.Count -eq 0 -or [string]::IsNullOrWhiteSpace($values[0]) -or @($values | Where-Object { -not [string]::Equals($_, $values[0], [StringComparison]::OrdinalIgnoreCase) }).Count) { return $null }
+    return $values[0]
+}
+function Get-PnpDriverBinding($Adapter, [object[]]$Devices, [object[]]$Properties) {
+    # Pure full-identity predicate, also exercised by AST-only fixture tests.
+    try {
+        $match = [regex]::Match($Adapter.Pnp, '(?i)^SWD\\WINTUN\\(\{[a-f0-9-]{36}\})$')
+        $classes = @()
+        if ($Devices.Count -eq 1) {
+            foreach ($key in @('Class', 'PNPClass')) {
+                $property = $Devices[0].PSObject.Properties[$key]
+                if ($null -ne $property -and $property.Value -is [string]) { $classes += $property.Value }
+            }
+        }
+        if (-not $match.Success -or [Guid]$match.Groups[1].Value -ne [Guid]$Adapter.Guid -or $Devices.Count -ne 1 -or
+            -not [string]::Equals((Get-PnpRowIdentity $Devices[0]), $Adapter.Pnp, [StringComparison]::OrdinalIgnoreCase) -or
+            $Devices[0].Status -cne 'OK' -or $classes.Count -eq 0 -or @($classes | Where-Object { $_ -cne 'Net' }).Count) { return $null }
+        $keys = @('DEVPKEY_Device_DriverInfPath', 'DEVPKEY_Device_DriverProvider', 'DEVPKEY_Device_DriverVersion')
+        if ($Properties.Count -ne $keys.Count) { return $null }
+        $data = @{}
+        foreach ($key in $keys) {
+            $rows = @($Properties | Where-Object { $_.KeyName -ceq $key })
+            if ($rows.Count -ne 1 -or -not [string]::Equals((Get-PnpRowIdentity $rows[0]), $Adapter.Pnp, [StringComparison]::OrdinalIgnoreCase) -or
+                $rows[0].Data -isnot [string] -or $rows[0].Data.Length -gt 256 -or $rows[0].Data -match '[\x00-\x1f\x7f]') { return $null }
+            $data[$key] = $rows[0].Data
+        }
+        if ($data[$keys[0]] -notmatch '^oem[0-9]{1,4}\.inf$' -or $data[$keys[1]] -ine 'WireGuard LLC' -or $data[$keys[2]] -notmatch '^\d+\.\d+\.\d+\.\d+$') { return $null }
+        return [pscustomobject]@{ InstanceId = $Adapter.Pnp; AdapterGuid = $Adapter.Guid; InfName = $data[$keys[0]]; Provider = $data[$keys[1]]; Version = $data[$keys[2]] }
+    } catch { return $null }
+}
+function Get-DriverPackageFingerprint($Package) {
+    try {
+        $files = @($Package.files)
+        if ($files.Count -lt 3 -or $files.Count -gt 64 -or $Package.publishedInfSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+            @($files | Where-Object { $_.file -like '*.cat' }).Count -ne 1 -or
+            @($files | Where-Object { $_.file -like '*.sys' }).Count -lt 1 -or
+            @($files | Where-Object { $_.file -like '*.inf' }).Count -lt 1) { return $null }
+        $original = @($files | Where-Object { $_.file -ceq $Package.originalInfFile -and $_.file -like '*.inf' })
+        if ($original.Count -ne 1 -or $original[0].sha256 -cne $Package.publishedInfSha256) { return $null }
+        $seen = @{}; $normalized = @()
+        foreach ($file in @($files | Sort-Object file)) {
+            if ($file.file -cnotmatch '^[a-z0-9][a-z0-9._/-]{0,200}$' -or $file.file.Contains('..') -or $seen.ContainsKey($file.file) -or
+                $file.sha256 -cnotmatch '^[a-f0-9]{64}$' -or ($file.sizeBytes -isnot [long] -and $file.sizeBytes -isnot [int]) -or
+                $file.sizeBytes -le 0 -or $file.sizeBytes -gt 16MB) { return $null }
+            $seen[$file.file] = $true
+            if ($file.file -match '\.(cat|sys)$' -and ($file.signatureStatus -cne 'Valid' -or
+                $file.signerThumbprint -notmatch '^[a-fA-F0-9]{40}$' -or $file.signerSubject -notmatch 'Microsoft Windows Hardware Compatibility Publisher')) { return $null }
+            $normalized += [ordered]@{ file = $file.file; sizeBytes = $file.sizeBytes; sha256 = $file.sha256;
+                signatureStatus = $file.signatureStatus; signerThumbprint = $file.signerThumbprint; signerSubject = $file.signerSubject }
+        }
+        return Get-TextSha ([ordered]@{ inf = $Package.infName.ToLowerInvariant(); provider = $Package.provider.ToLowerInvariant(); version = $Package.version;
+            originalInfFile = $Package.originalInfFile; publishedInfSha256 = $Package.publishedInfSha256; files = $normalized } | ConvertTo-Json -Depth 10 -Compress)
+    } catch { return $null }
+}
+function Test-SignedPackageContinuity($Binding, $CurrentPackage, $PreviousProof) {
+    try {
+        if ($null -eq $PreviousProof -or $PreviousProof.phase -cne 'stop' -or
+            -not (Test-OwnedSignedDriver $PreviousProof.binding.InstanceId @($PreviousProof.signedDriver)) -or
+            $PreviousProof.signedDriver.InfName -ine $PreviousProof.binding.InfName -or
+            $PreviousProof.signedDriver.DriverVersion -cne $PreviousProof.binding.Version -or
+            $Binding.InfName -ine $PreviousProof.binding.InfName -or $Binding.Provider -ine $PreviousProof.binding.Provider -or
+            $Binding.Version -cne $PreviousProof.binding.Version -or $CurrentPackage.infName -ine $Binding.InfName -or
+            $CurrentPackage.provider -ine $Binding.Provider -or $CurrentPackage.version -cne $Binding.Version) { return $false }
+        $current = Get-DriverPackageFingerprint $CurrentPackage
+        $previous = Get-DriverPackageFingerprint $PreviousProof.package
+        return $null -ne $current -and $current -ceq $previous
+    } catch { return $false }
+}
+function Assert-OwnedDriverRows([string]$PnpDeviceId, [object[]]$Rows) {
+    if ($Rows.Count -gt 0 -and ($Rows.Count -ne 1 -or -not (Test-OwnedSignedDriver $PnpDeviceId $Rows))) {
+        throw 'Present owned-device WMI driver is unsigned, foreign or ambiguous; fallback forbidden.'
+    }
+}
+function Resolve-OwnedDriverProof([string]$Phase, [string]$PnpDeviceId, [object[]]$Rows, $Binding, $Package, $PreviousProof) {
+    Assert-OwnedDriverRows $PnpDeviceId $Rows
+    if ($null -eq $Binding) { return $null }
+    if (-not [string]::Equals($Binding.InstanceId, $PnpDeviceId, [StringComparison]::OrdinalIgnoreCase)) { throw 'Current PnP instance identity differs.' }
+    if ($Rows.Count -eq 1) {
+        $driver = $Rows[0]
+        if ($driver.InfName -ine $Binding.InfName -or $driver.DriverVersion -cne $Binding.Version -or $driver.DriverProviderName -ine $Binding.Provider -or
+            $Package.infName -ine $Binding.InfName -or $Package.provider -ine $Binding.Provider -or $Package.version -cne $Binding.Version -or
+            $null -eq (Get-DriverPackageFingerprint $Package)) { throw 'Current PnP/package differs from the signed WMI driver; fallback forbidden.' }
+        return [ordered]@{ signed = $true; signer = $driver.Signer; version = $Binding.Version; provider = $Binding.Provider;
+            pnpInstanceId = $Binding.InstanceId; infName = $Binding.InfName; proofMethod = 'exact-WMI-plus-current-PnP-signed-package'; packageProof = $Package }
+    }
+    if ($Phase -ceq 'crash' -and $null -ne $PreviousProof) {
+        if (-not (Test-SignedPackageContinuity $Binding $Package $PreviousProof)) { throw 'Current exact PnP instance did not bind the unchanged signed Stop driver package.' }
+        return [ordered]@{ signed = $true; signer = $PreviousProof.signedDriver.Signer; version = $Binding.Version; provider = $Binding.Provider;
+            pnpInstanceId = $Binding.InstanceId; infName = $Binding.InfName; proofMethod = 'exact-current-PnP-plus-unchanged-signed-Stop-package';
+            priorSignedPnpInstanceId = $PreviousProof.binding.InstanceId; currentWmiRows = 0; packageProof = $Package }
+    }
+    return $null
+}
+function Assert-LabAcceptance($Receipt, [int]$UnexpectedFixtureEvents) {
+    if ($Receipt.nativeStack -cne 'mips' -or $Receipt.stages.Count -ne 2 -or $Receipt.cleanup.Count -ne 2 -or $UnexpectedFixtureEvents -ne 0) {
+        throw 'Complete Stop and Crash Mips data-plane/cleanup evidence is required.'
+    }
+    foreach ($phase in @('stop', 'crash')) {
+        $stages = @($Receipt.stages | Where-Object { $_.phase -ceq $phase })
+        $cleanup = @($Receipt.cleanup | Where-Object { $_.phase -ceq $phase })
+        if ($stages.Count -ne 1 -or $cleanup.Count -ne 1) { throw 'Missing or duplicate Stop/Crash stage.' }
+        $stage = $stages[0]
+        if ($stage.status -cne 'PASS' -or $stage.driver.signed -isnot [bool] -or -not $stage.driver.signed -or
+            $stage.loopbackBypassObserved -isnot [bool] -or -not $stage.loopbackBypassObserved -or $stage.probes.Count -ne 2 -or
+            $stage.observedRoutes.Count -ne 2) { throw 'Stage lacks signed driver, native families, loopback or route proof.' }
+        foreach ($family in @('v4', 'v6')) {
+            $probes = @($stage.probes | Where-Object { $_.family -ceq $family })
+            if ($probes.Count -ne 1) { throw 'Missing or duplicate native address family.' }
+            $probe = $probes[0]
+            $source = if ($family -ceq 'v4') { '203.0.113.1' } else { '2001:db8::1' }
+            $dnsType = if ($family -ceq 'v4') { 1 } else { 28 }
+            foreach ($flag in @('tcp', 'udp', 'dns', 'nativeSocket')) {
+                if ($probe.$flag -isnot [bool] -or -not $probe.$flag) { throw 'Native TCP/UDP/DNS family evidence is incomplete.' }
+            }
+            if ($probe.tcpSource -cne $source -or $probe.udpSource -cne $source -or $probe.dnsSource -cne $source -or $probe.dnsType -ne $dnsType) { throw 'Native socket source or DNS record family differs.' }
+        }
+        foreach ($prefix in @('203.0.113.0/24', '2001:db8::/64')) {
+            $routes = @($stage.observedRoutes | Where-Object { $_.Prefix -ceq $prefix })
+            $nextHop = if ($prefix -ceq '203.0.113.0/24') { '0.0.0.0' } else { '::' }
+            if ($routes.Count -ne 1 -or $routes[0].Guid -cne $stage.adapter.Guid -or $routes[0].Index -ne $stage.adapter.Index -or
+                $routes[0].Name -cne $stage.adapter.Name -or $routes[0].NextHop -cne $nextHop -or $routes[0].Cleaned -isnot [bool] -or -not $routes[0].Cleaned) { throw 'Exact owned scoped route cleanup evidence differs.' }
+        }
+        foreach ($flag in @('adapterAbsent', 'ownedRoutesAbsent', 'defaultRouteUnchanged', 'hostDnsUnchanged')) {
+            if ($cleanup[0].$flag -isnot [bool] -or -not $cleanup[0].$flag) { throw 'Stop/Crash cleanup or host invariant is incomplete.' }
+        }
+    }
+}
+function Read-OwnedPnpBinding($Adapter) {
+    $devices = @(Get-PnpDevice -InstanceId $Adapter.Pnp -PresentOnly -ErrorAction Stop)
+    $properties = @(Get-PnpDeviceProperty -InstanceId $Adapter.Pnp -KeyName @('DEVPKEY_Device_DriverInfPath', 'DEVPKEY_Device_DriverProvider', 'DEVPKEY_Device_DriverVersion') -ErrorAction Stop)
+    return Get-PnpDriverBinding $Adapter $devices $properties
+}
+function Read-DriverPackageProof($Binding, [string]$Phase) {
+    $packages = @(Get-WindowsDriver -Online -Driver $Binding.InfName -ScratchDirectory $lab -LogPath (Assert-LabPath (Join-Path $lab "$Phase-dism.log")) -ErrorAction Stop |
+        Select-Object Driver, OriginalFileName, ProviderName, Version -Unique)
+    if ($packages.Count -ne 1 -or [IO.Path]::GetFileName([string]$packages[0].Driver) -ine $Binding.InfName -or
+        $packages[0].ProviderName -ine $Binding.Provider -or [string]$packages[0].Version -cne $Binding.Version) { throw 'Current exact PnP binding did not resolve to one matching installed driver package.' }
+    $storeRoot = [IO.Path]::GetFullPath((Join-Path $env:SystemRoot 'System32/DriverStore/FileRepository')).TrimEnd('\')
+    $originalInf = [IO.Path]::GetFullPath([string]$packages[0].OriginalFileName)
+    if (-not $originalInf.StartsWith($storeRoot + '\', [StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetExtension($originalInf) -ine '.inf') { throw 'Driver package escaped the Windows DriverStore.' }
+    $directory = [IO.Path]::GetDirectoryName($originalInf); Assert-NoReparse $directory
+    $entries = @(Get-ChildItem -LiteralPath $directory -Recurse -Force)
+    if (@($entries | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) { throw 'Reparse driver-package entry refused.' }
+    $files = @($entries | Where-Object { -not $_.PSIsContainer })
+    if ($files.Count -lt 3 -or $files.Count -gt 64) { throw 'Driver package file count exceeded bound.' }
+    $proof = [ordered]@{ infName = $Binding.InfName; provider = $Binding.Provider; version = $Binding.Version;
+        originalInfFile = [IO.Path]::GetRelativePath($directory, $originalInf).Replace('\', '/').ToLowerInvariant(); files = @(); publishedInfSha256 = $null }
+    $total = 0
+    foreach ($file in $files) {
+        $total += $file.Length
+        if ($file.Length -le 0 -or $file.Length -gt 16MB -or $total -gt 32MB -or -not $file.FullName.StartsWith($directory + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Driver package file escaped bounds.' }
+        $record = [ordered]@{ file = [IO.Path]::GetRelativePath($directory, $file.FullName).Replace('\', '/').ToLowerInvariant();
+            sizeBytes = [long]$file.Length; sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant();
+            signatureStatus = $null; signerThumbprint = $null; signerSubject = $null }
+        if ($file.Extension -in @('.cat', '.sys')) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or
+                $signature.SignerCertificate.Subject -notmatch 'Microsoft Windows Hardware Compatibility Publisher') { throw 'Current owned driver/catalog Authenticode verification failed.' }
+            $record.signatureStatus = [string]$signature.Status; $record.signerThumbprint = $signature.SignerCertificate.Thumbprint
+            $record.signerSubject = $signature.SignerCertificate.Subject
+        }
+        $proof.files += $record
+    }
+    $publishedInf = [IO.Path]::GetFullPath((Join-Path $env:SystemRoot ('INF/' + $Binding.InfName)))
+    Assert-NoReparse ([IO.Path]::GetDirectoryName($publishedInf))
+    $published = Get-Item -LiteralPath $publishedInf
+    if ($published.PSIsContainer -or ($published.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $published.Length -gt 1MB) { throw 'Published owned INF is not a regular bounded file.' }
+    $proof.publishedInfSha256 = (Get-FileHash -LiteralPath $publishedInf -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($proof.publishedInfSha256 -cne (Get-FileHash -LiteralPath $originalInf -Algorithm SHA256).Hash.ToLowerInvariant() -or
+        $null -eq (Get-DriverPackageFingerprint $proof)) { throw 'Published INF/package byte or signed-catalog binding failed.' }
+    return [pscustomobject]$proof
 }
 function Remove-OwnedRoutes {
     foreach ($route in $ownedRoutes) {
@@ -187,20 +515,18 @@ function Assert-CleanStage($Adapter, [string]$Phase) {
 }
 
 try {
+    $receipt.windowsCommandProviders = Initialize-LabWindowsModules
     $script:baselineInterfaceIndexes = @(Get-NetAdapter -IncludeHidden | ForEach-Object { $_.ifIndex })
     $baseline = Get-HostInvariant
     foreach ($prefix in $prefixes) {
         if (@(Get-NetRoute -PolicyStore ActiveStore | Where-Object { $_.DestinationPrefix -ceq $prefix }).Count) { throw "Fixture prefix already routed: $prefix" }
     }
-    $coreZip = Join-Path $lab 'mihomo.zip'
     $wintunZip = Join-Path $lab 'wintun.zip'
     $script:coreExe = Join-Path $lab 'mihomo.exe'
     $referenceDll = Join-Path $lab 'wintun-reference.dll'
-    Receive-PinnedArchive $pins.coreUrl $coreZip $pins.archiveSha256
+    $receipt.nativeInputProvenance = Receive-HostedNativeCore $script:coreExe
     Receive-PinnedArchive $pins.wintunUrl $wintunZip $pins.wintunArchiveSha256
-    Expand-OnlyEntry $coreZip 'mihomo-windows-amd64-v3.exe' $script:coreExe
     Expand-OnlyEntry $wintunZip 'wintun/bin/amd64/wintun.dll' $referenceDll
-    if ((Get-Sha $script:coreExe) -cne $pins.exeSha256 -or (Get-Item -LiteralPath $script:coreExe).Length -ne $pins.exeSize) { throw 'Extracted core does not match the production binary manifest.' }
     $signature = Get-AuthenticodeSignature -LiteralPath $referenceDll
     if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or $signature.SignerCertificate.Subject -notmatch 'WireGuard') {
         throw 'Official Wintun reference DLL Authenticode validation failed; nothing will be loaded.'
@@ -418,9 +744,10 @@ public sealed class TunLabFixture : IDisposable {
         }
         $addresses = @(Get-NetIPAddress -InterfaceIndex $adapter.Index | ForEach-Object { $_.IPAddress })
         if ('203.0.113.1' -notin $addresses -or '2001:db8::1' -notin $addresses) { throw 'TUN did not receive both fixture-family addresses.' }
-        # The adapter can become Up before the signed-driver WMI inventory has
-        # converged. Keep the exact identity/signature/provider requirements;
-        # record scoped observations so a failed gate has an inspectable cause.
+        # A new instance can be live while Win32_PnPSignedDriver still has no row.
+        # Exact current PnP binding + fresh signed package bytes can establish
+        # Crash readiness against the signed package already observed at Stop.
+        # A present unsigned, foreign or changed row is never a fallback case.
         $driverObservation = [ordered]@{ phase = $phase; adapterPnpDeviceId = $adapter.Pnp;
             exactIdentityRequired = $true; signatureRequired = $true; providerRequired = 'WireGuard';
             identityComparison = 'OrdinalIgnoreCase';
@@ -428,6 +755,7 @@ public sealed class TunLabFixture : IDisposable {
         $receipt.driverObservations += $driverObservation
         $driverWait = [Diagnostics.Stopwatch]::StartNew()
         $drivers = @()
+        $driverReady = $null
         $pnpFilterValue = $adapter.Pnp.Replace('\', '\\').Replace("'", "\'")
         do {
             # Query only the owned device. Enumerating every host driver is both
@@ -440,12 +768,25 @@ public sealed class TunLabFixture : IDisposable {
                 continue
             }
             $drivers = @($inventory | Where-Object { [string]::Equals([string]$_.DeviceID, $adapter.Pnp, [StringComparison]::OrdinalIgnoreCase) })
-            $scopedRows = @($inventory | Where-Object { $_.DeviceID -ieq $adapter.Pnp -or $_.DriverProviderName -match 'WireGuard' -or $_.DeviceID -match '^SWD\\WINTUN\\' } |
-                Select-Object DeviceID, IsSigned, DriverProviderName, DriverVersion, InfName, Signer)
+            Assert-OwnedDriverRows $adapter.Pnp $inventory
+            $scopedRows = @($drivers | Select-Object DeviceID, IsSigned, DriverProviderName, DriverVersion, InfName, Signer)
             $driverObservation.attempts += [ordered]@{ elapsedMs = [int]$driverWait.ElapsedMilliseconds;
                 fullIdentityMatchCount = $drivers.Count; caseSensitiveMatchCount = @($inventory | Where-Object { $_.DeviceID -ceq $adapter.Pnp }).Count; scopedDrivers = $scopedRows }
-            if (Test-OwnedSignedDriver $adapter.Pnp $inventory) {
+            $binding = $null
+            try { $binding = Read-OwnedPnpBinding $adapter }
+            catch { $driverObservation.attempts[-1]['pnpQueryError'] = $_.Exception.Message }
+            if ($null -eq $binding) { Start-Sleep -Milliseconds 300; continue }
+            $driverObservation.attempts[-1]['currentPnpBinding'] = $binding
+            if ($drivers.Count -eq 1 -or ($phase -ceq 'crash' -and $null -ne $signedPackageProof)) {
+                $package = Read-DriverPackageProof $binding $phase
+                $driverReady = Resolve-OwnedDriverProof $phase $adapter.Pnp $inventory $binding $package $signedPackageProof
+                if ($null -ne $driverReady -and $phase -ceq 'stop') {
+                    $signedPackageProof = [pscustomobject]@{ phase = $phase; binding = $binding; signedDriver = $drivers[0]; package = $package }
+                }
+            }
+            if ($null -ne $driverReady) {
                 $driverObservation.status = 'PASS'
+                $driverObservation.proof = $driverReady
                 break
             }
             Start-Sleep -Milliseconds 300
@@ -462,7 +803,7 @@ public sealed class TunLabFixture : IDisposable {
         }
         Assert-HostInvariant
         $stage = [ordered]@{ phase = $phase; status = 'FAILED'; adapter = $adapter; adapterStatus = [string]$a.Status;
-            driver = @{ signed = [bool]$drivers[0].IsSigned; signer = $drivers[0].Signer; version = $drivers[0].DriverVersion; provider = $drivers[0].DriverProviderName };
+            driver = $driverReady;
             observedRoutes = @($ownedRoutes | Where-Object { $_.Guid -eq $adapter.Guid }); probes = @() }
         $receipt.stages += $stage
         foreach ($family in @('v4', 'v6')) {
@@ -478,7 +819,8 @@ public sealed class TunLabFixture : IDisposable {
             if (@($fixture.TcpHits.ToArray() | Where-Object { $_ -ceq "$payload|tcp" }).Count -ne 1 -or
                 @($fixture.UdpHits.ToArray() | Where-Object { $_ -ceq "$payload|udp" }).Count -ne 1 -or
                 "$queryName|$type" -notin $fixture.DnsHits.ToArray()) { throw 'Native traffic did not reach the owned echo/DNS fixture exactly as requested.' }
-            $stage.probes += @{ family = $family; tcp = $true; udp = $true; dns = $true; nativeSocket = $true; source = $tcpSource; dnsType = $type }
+            $stage.probes += @{ family = $family; tcp = $true; udp = $true; dns = $true; nativeSocket = $true;
+                source = $tcpSource; tcpSource = $tcpSource; udpSource = $udpSource; dnsSource = $dnsSource; dnsType = $type }
         }
         # Core outbounds and DNS use loopback; their destination must never select the TUN.
         $loopback = @(Find-NetRoute -RemoteIPAddress '127.0.0.1' | Where-Object { $_.PSObject.Properties.Name -contains 'DestinationPrefix' })
@@ -501,6 +843,7 @@ public sealed class TunLabFixture : IDisposable {
         }
         $stage.status = 'PASS'
     }
+    Assert-LabAcceptance $receipt $fixture.Unexpected.Count
     $receipt.status = 'PASS'
 } catch {
     $failure = $_
