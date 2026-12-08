@@ -89,10 +89,27 @@ function Select-TlsDiagnosticEvidence($Rows){
     };$safe+=[ordered]@{role=$row.role;stage=$row.stage;success=$false;hasPrivateKey=$row.hasPrivateKey;frames=$copy;messagesIncluded=$false}
   };return ,$safe
 }
+function Select-RouteReadinessEvidence($Value){
+  $keys=@('schemaVersion','controllerTunEnabled','controllerDeviceMatched','ownedAdapterGuid','ownedAdapterUp','ownedInterfaceIndices','ownedInterfaceLuids','ipv4','ipv6','nonOwnedRoutesExcluded')
+  Need (@($Value.PSObject.Properties.Name).Count -eq $keys.Count -and @($Value.PSObject.Properties.Name|Where-Object {$_ -notin $keys}).Count -eq 0) 'Readiness evidence fields invalid.'
+  Need (($Value.schemaVersion -is [int] -or $Value.schemaVersion -is [long]) -and $Value.schemaVersion -eq 1 -and $Value.ownedAdapterGuid -is [string] -and $Value.ownedAdapterGuid -cmatch '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$') 'Readiness adapter identity invalid.'
+  foreach($field in @('controllerTunEnabled','controllerDeviceMatched','ownedAdapterUp','nonOwnedRoutesExcluded')){Need ($Value.$field -is [bool] -and $Value.$field) 'Readiness authority observation invalid.'}
+  $indices=@($Value.ownedInterfaceIndices);$luids=@($Value.ownedInterfaceLuids);Need ($indices.Count -ge 1 -and $indices.Count -le 4 -and $luids.Count -ge 1 -and $luids.Count -le 4) 'Readiness identity collection bound invalid.'
+  foreach($index in $indices){Need (($index -is [int] -or $index -is [long]) -and $index -ge 1 -and $index -le [int]::MaxValue) 'Readiness interface index invalid.'}
+  foreach($luid in $luids){Need ($luid -is [string] -and $luid -cmatch '^[a-f0-9]{16}$' -and $luid -cne '0000000000000000') 'Readiness interface LUID invalid.'}
+  $safe=[ordered]@{schemaVersion=1;controllerTunEnabled=$true;controllerDeviceMatched=$true;ownedAdapterGuid=$Value.ownedAdapterGuid;ownedAdapterUp=$true;ownedInterfaceIndices=$indices;ownedInterfaceLuids=$luids;nonOwnedRoutesExcluded=$true}
+  foreach($pair in @(@{field='ipv4';family=2},@{field='ipv6';family=23})){
+    $row=$Value.($pair.field);$keys=@('family','ownedRouteCount','defaultObserved','lowerHalfObserved','upperHalfObserved','wholeFamilyObserved')
+    Need (@($row.PSObject.Properties.Name).Count -eq $keys.Count -and @($row.PSObject.Properties.Name|Where-Object {$_ -notin $keys}).Count -eq 0 -and ($row.family -is [int] -or $row.family -is [long]) -and $row.family -eq $pair.family -and ($row.ownedRouteCount -is [int] -or $row.ownedRouteCount -is [long]) -and $row.ownedRouteCount -ge 0 -and $row.ownedRouteCount -le 100000) 'Readiness family fields invalid.'
+    foreach($field in @('defaultObserved','lowerHalfObserved','upperHalfObserved','wholeFamilyObserved')){Need ($row.$field -is [bool]) 'Readiness family coverage type invalid.'}
+    Need ($row.wholeFamilyObserved -eq ($row.defaultObserved -or ($row.lowerHalfObserved -and $row.upperHalfObserved)) -and ($row.ownedRouteCount -gt 0 -or (-not $row.defaultObserved -and -not $row.lowerHalfObserved -and -not $row.upperHalfObserved))) 'Readiness family coverage inconsistent.'
+    $safe[$pair.field]=[ordered]@{family=$row.family;ownedRouteCount=$row.ownedRouteCount;defaultObserved=$row.defaultObserved;lowerHalfObserved=$row.lowerHalfObserved;upperHalfObserved=$row.upperHalfObserved;wholeFamilyObserved=$row.wholeFamilyObserved}
+  };return $safe
+}
 function Select-ServiceFailureEvidence($Value){
   # The protected service emits only fixed stages and message-free numeric/type
   # metadata. Rebuild the exact whitelist; never upload its private runtime file.
-  $allowed=@('schemaVersion','stage','code','recordedAtMs','exceptionChain','innerDepthLimitReached','messagesIncluded','captureExitCode')
+  $allowed=@('schemaVersion','stage','code','recordedAtMs','exceptionChain','innerDepthLimitReached','messagesIncluded','captureExitCode','readiness')
   Need (@($Value.PSObject.Properties.Name|Where-Object {$_ -notin $allowed}).Count -eq 0) 'Service diagnostic fields invalid.'
   Need (($Value.schemaVersion -is [int] -or $Value.schemaVersion -is [long]) -and $Value.schemaVersion -eq 1 -and $Value.stage -is [string] -and [Autopilot.Tun.TunFailureDiagnostic]::IsValidStage($Value.stage) -and $Value.code -is [string] -and $Value.code -cmatch '^[A-Z][A-Z0-9_]{1,70}$' -and ($Value.recordedAtMs -is [int] -or $Value.recordedAtMs -is [long]) -and $Value.recordedAtMs -ge 1 -and $Value.recordedAtMs -le 9007199254740991L -and $Value.innerDepthLimitReached -is [bool] -and $Value.messagesIncluded -is [bool] -and -not $Value.messagesIncluded) 'Service diagnostic metadata invalid.'
   $frames=@($Value.exceptionChain);Need ($frames.Count -ge 1 -and $frames.Count -le 6) 'Service diagnostic depth invalid.';$safeFrames=@();$lastCode='TUN_SERVICE_OPERATION_FAILED'
@@ -110,6 +127,7 @@ function Select-ServiceFailureEvidence($Value){
   Need ($Value.code -ceq $lastCode) 'Service diagnostic aggregate code invalid.'
   $safe=[ordered]@{schemaVersion=1;stage=$Value.stage;code=$Value.code;recordedAtMs=$Value.recordedAtMs;exceptionChain=$safeFrames;innerDepthLimitReached=$Value.innerDepthLimitReached;messagesIncluded=$false}
   if($null -ne $Value.PSObject.Properties['captureExitCode']){Need (($Value.captureExitCode -is [int] -or $Value.captureExitCode -is [long]) -and $Value.captureExitCode -ge [int]::MinValue -and $Value.captureExitCode -le [int]::MaxValue) 'Capture exit code invalid.';$safe.captureExitCode=$Value.captureExitCode}
+  if($null -ne $Value.PSObject.Properties['readiness']){$safe.readiness=Select-RouteReadinessEvidence $Value.readiness}
   Need ([Text.Encoding]::UTF8.GetByteCount(($safe|ConvertTo-Json -Depth 12 -Compress)) -le 16384) 'Service diagnostic evidence bound exceeded.';return $safe
 }
 function Get-DiagnosticCatalogHash([string]$Image){

@@ -15,7 +15,7 @@ try{
   if($actual -cne $manifest.serviceHash){throw 'ACTUAL_FORMATTER_ASSEMBLY_HASH_MISMATCH'}
   $null=[Reflection.Assembly]::LoadFrom($assemblyFile)
   $tokens=$null;$errors=$null;$ast=[Management.Automation.Language.Parser]::ParseFile([IO.Path]::Combine($Workspace,'scripts\tun-service-acceptance\run.ps1'),[ref]$tokens,[ref]$errors);if($errors.Count){throw 'HARNESS_PARSE_FAILED'}
-  foreach($name in @('Need','Select-ServiceFailureEvidence')){$matches=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst]},$true)|Where-Object Name -CEQ $name);if($matches.Count -ne 1){throw 'PURE_SERVICE_FAILURE_RECEIVER_MISSING'};. ([scriptblock]::Create($matches[0].Extent.Text))}
+  foreach($name in @('Need','Select-RouteReadinessEvidence','Select-ServiceFailureEvidence')){$matches=@($ast.FindAll({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst]},$true)|Where-Object Name -CEQ $name);if($matches.Count -ne 1){throw 'PURE_SERVICE_FAILURE_RECEIVER_MISSING'};. ([scriptblock]::Create($matches[0].Extent.Text))}
   $script:passed=0
   function Test([string]$name,[scriptblock]$run){& $run;$script:passed++;'SERVICE_FAILURE_CASE_PASS '+$name}
   function Value([Exception]$exception,[string]$stage='capture-spawn',$exitCode=$null){$raw=[Autopilot.Tun.TunFailureDiagnostic]::Build($stage,$exception,1796764000000L,$exitCode);$bytes=[Autopilot.Tun.SafeJson]::Encode($raw,16384);return [Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json}

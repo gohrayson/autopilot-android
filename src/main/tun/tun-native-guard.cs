@@ -109,6 +109,13 @@ namespace Autopilot.Tun {
     public static string RandomHex(int bytes){var b=new byte[bytes];using(var random=RandomNumberGenerator.Create())random.GetBytes(b);return Hex(b);}
     internal static void CloseKernelHandle(IntPtr handle){if(handle!=IntPtr.Zero)CloseHandle(handle);}
     static IOException NativeFailure(string code){int native=Marshal.GetLastWin32Error();return new IOException(code,new System.ComponentModel.Win32Exception(native));}
+    internal static SortedDictionary<string,string> CaptureEnvironment(System.Collections.IDictionary source){
+      var values=new SortedDictionary<string,string>(StringComparer.OrdinalIgnoreCase);foreach(System.Collections.DictionaryEntry entry in source){string key=entry.Key as string,value=entry.Value as string;if(key!=null&&value!=null&&!new[]{"HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","SKIP_SYSTEM_IPV6_CHECK"}.Contains(key,StringComparer.OrdinalIgnoreCase))values[key]=value;}
+      // Our fixed profile requires IPv6 capture even on an IPv4-only underlay.
+      // The pinned parser otherwise removes the explicit TUN IPv6 address.
+      // This is a child-only constant; ambient values and OS settings are unused.
+      values["SKIP_SYSTEM_IPV6_CHECK"]="1";return values;
+    }
     static IntPtr NewKillOnCloseJob(){IntPtr job=CreateJobObject(IntPtr.Zero,null);if(job==IntPtr.Zero)throw NativeFailure("CAPTURE_JOB_CREATE");IntPtr limits=Marshal.AllocHGlobal(144);try{for(int i=0;i<144;i++)Marshal.WriteByte(limits,i,0);Marshal.WriteInt32(limits,16,0x2000);if(!SetInformationJobObject(job,9,limits,144))throw NativeFailure("CAPTURE_JOB_LIMITS");return job;}catch{CloseHandle(job);throw;}finally{Marshal.FreeHGlobal(limits);}}
     public static void BindBrokerLifetime(){if(brokerLifetimeJob!=IntPtr.Zero)return;var job=NewKillOnCloseJob();using(var self=System.Diagnostics.Process.GetCurrentProcess()){if(!AssignProcessToJobObject(job,self.Handle)){CloseHandle(job);throw new IOException("BROKER_LIFETIME_JOB_ASSIGN");}}brokerLifetimeJob=job;}
     public static CaptureChild StartCapture(string image,string directory,string profile,Action<ProcessPin> beforeResume){
@@ -116,7 +123,7 @@ namespace Autopilot.Tun {
       var result=new CaptureChild();IntPtr environment=IntPtr.Zero;ProcessInformation created=new ProcessInformation();bool resumed=false;
       try{
         if(brokerLifetimeJob==IntPtr.Zero)throw new IOException("BROKER_LIFETIME_NOT_BOUND");result.Job=NewKillOnCloseJob();
-        var values=new SortedDictionary<string,string>(StringComparer.OrdinalIgnoreCase);foreach(System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables()){string key=entry.Key as string,value=entry.Value as string;if(key!=null&&value!=null&&!new[]{"HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","SKIP_SYSTEM_IPV6_CHECK"}.Contains(key,StringComparer.OrdinalIgnoreCase))values[key]=value;}
+        var values=CaptureEnvironment(Environment.GetEnvironmentVariables());
         environment=Marshal.StringToHGlobalUni(String.Join("\0",values.Select(pair=>pair.Key+"="+pair.Value))+"\0\0");var startup=new StartupInfo{cb=Marshal.SizeOf(typeof(StartupInfo))};
         string command="\""+image+"\" -d \""+directory+"\" -f \""+profile+"\"";
         if(!CreateProcess(image,new StringBuilder(command),IntPtr.Zero,IntPtr.Zero,false,0x08000404u,environment,directory,ref startup,out created))throw NativeFailure("CAPTURE_CREATE_SUSPENDED");
