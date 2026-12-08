@@ -678,6 +678,7 @@ public sealed class RestrictedLaunchRecord {
     public string FailureCode;
     public Dictionary<string, object> DesktopProof;
     public Dictionary<string, object> SuspendedTokenProof;
+    public Dictionary<string, object> DefaultDaclCorrection;
     public string CommandKind;
     public readonly List<Dictionary<string, object>> DebugEvents = new List<Dictionary<string, object>>();
     public string DebugOutcome;
@@ -717,6 +718,7 @@ public static class RestrictedBackend {
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool DebugActiveProcessStop(uint pid);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern uint GetFinalPathNameByHandleW(IntPtr handle, StringBuilder path, uint capacity, uint flags);
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string text, uint revision, out IntPtr descriptor, out uint bytes);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetSecurityDescriptorDacl(IntPtr descriptor, [MarshalAs(UnmanagedType.Bool)] out bool present, out IntPtr dacl, [MarshalAs(UnmanagedType.Bool)] out bool defaulted);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr value);
     [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateWindowStationW(string name, uint flags, uint access, ref SecurityAttributes security);
@@ -783,8 +785,8 @@ public static class RestrictedBackend {
                     if (sid.BinaryLength != length - 8) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_SID_BOUND");
                     if (mask != 0 && (flags & 8) == 0) {
                         if (sid.Value == current) result["currentUserAllow"] = true;
-                        else if (sid.Value == "S-1-5-18") result["systemAllow"] = true;
-                        else if (sid.Value == "S-1-5-32-544") result["administratorsAllow"] = true;
+                        if (sid.Value == "S-1-5-18") result["systemAllow"] = true;
+                        if (sid.Value == "S-1-5-32-544") result["administratorsAllow"] = true;
                     }
                 }
                 at += length;
@@ -794,6 +796,51 @@ public static class RestrictedBackend {
             // No DACL content, SID list or security mutation is exposed.
             return result;
         } finally { Marshal.FreeHGlobal(bytes); }
+    }
+    static byte[] DefaultDaclBytes(IntPtr token) {
+        int required; GetTokenInformation(token, 6, IntPtr.Zero, 0, out required);
+        if (required < IntPtr.Size || required > 65536) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_READ_BOUND");
+        IntPtr buffer = Marshal.AllocHGlobal(required);
+        try {
+            if (!GetTokenInformation(token, 6, buffer, required, out required)) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_READ_" + Marshal.GetLastWin32Error());
+            IntPtr acl = Marshal.ReadIntPtr(buffer); if (acl == IntPtr.Zero) return null;
+            long offset = acl.ToInt64() - buffer.ToInt64();
+            if (offset < IntPtr.Size || offset + 8 > required) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_READ_LAYOUT");
+            int size = (ushort)Marshal.ReadInt16(acl, 2);
+            if (size < 8 || offset + size > required) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_READ_SIZE");
+            var bytes = new byte[size]; Marshal.Copy(acl, bytes, 0, size); return bytes;
+        } finally { Marshal.FreeHGlobal(buffer); }
+    }
+    static string DefaultDaclFingerprint(IntPtr token) {
+        byte[] bytes = DefaultDaclBytes(token);
+        return Digest(bytes == null ? new byte[] { 0 } : new byte[] { 1 }.Concat(bytes).ToArray());
+    }
+    static Dictionary<string, object> CorrectOwnedRestrictedDefaultDacl(IntPtr restricted, IntPtr caller) {
+        if (restricted == IntPtr.Zero || caller == IntPtr.Zero || restricted == caller) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_TARGET");
+        string sid = UserSid(restricted);
+        if (!String.Equals(sid, UserSid(caller), StringComparison.Ordinal)) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_USER_MISMATCH");
+        string callerBefore = DefaultDaclFingerprint(caller);
+        var before = DefaultDaclObservation(restricted);
+        var principals = new HashSet<string>(new[] { sid, "S-1-5-18" }, StringComparer.Ordinal);
+        string sddl = "D:P" + String.Concat(principals.Select(item => "(A;;GA;;;" + item + ")"));
+        IntPtr descriptor = IntPtr.Zero, information = IntPtr.Zero;
+        try {
+            // Only the just-created restricted token's default for FUTURE
+            // objects changes. No caller token, process DACL, existing object,
+            // group, privilege or account policy is adjusted here.
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out descriptor, out uint bytes)) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_BUILD_" + Marshal.GetLastWin32Error());
+            if (!GetSecurityDescriptorDacl(descriptor, out bool present, out IntPtr acl, out bool defaulted) || !present || acl == IntPtr.Zero || defaulted) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_EXTRACT_" + Marshal.GetLastWin32Error());
+            information = Marshal.AllocHGlobal(IntPtr.Size); Marshal.WriteIntPtr(information, acl);
+            if (!SetTokenInformation(restricted, 6, information, IntPtr.Size)) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_SET_" + Marshal.GetLastWin32Error());
+            byte[] observed = DefaultDaclBytes(restricted);
+            if (observed == null) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_READBACK_NULL");
+            var carrier = new byte[20 + observed.Length]; Buffer.BlockCopy(observed, 0, carrier, 20, observed.Length);
+            VerifyAcl(carrier, 20, principals, 0x10000000, 0);
+            var after = DefaultDaclObservation(restricted);
+            if (!(bool)after["currentUserAllow"] || !(bool)after["systemAllow"] || (bool)after["administratorsAllow"] || (bool)after["nullDacl"] || (bool)after["denyPresence"]) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_READBACK_POLICY");
+            if (!String.Equals(callerBefore, DefaultDaclFingerprint(caller), StringComparison.Ordinal)) throw new IOException("OWNED_TOKEN_DEFAULT_DACL_CALLER_CHANGED");
+            return new Dictionary<string, object> {{"scope", "new-restricted-token-default-only"}, {"before", before}, {"after", after}, {"exactCurrentUserSystemAllowOnlyReadback", true}, {"callerDefaultDaclUnchanged", true}, {"existingObjectOrProcessDaclChanged", false}, {"tokenGroupsOrPrivilegesChanged", false}, {"runtimeCauseEstablished", false}};
+        } finally { if (information != IntPtr.Zero) Marshal.FreeHGlobal(information); if (descriptor != IntPtr.Zero) LocalFree(descriptor); }
     }
     sealed class ScopedSecurityPrivilege : IDisposable {
         readonly IntPtr token;
@@ -1068,6 +1115,9 @@ public static class RestrictedBackend {
         try {
             if (!OpenProcessToken(Process.GetCurrentProcess().Handle, 0x1ff, out original)) throw new IOException("OPEN_PARENT_TOKEN_" + Marshal.GetLastWin32Error());
             admin = Sid("S-1-5-32-544"); if (!CreateRestrictedToken(original, 1, 1, new[] { new SidAndAttributes { Sid = admin, Attributes = 0 } }, 0, IntPtr.Zero, 0, IntPtr.Zero, out restricted)) throw new IOException("RESTRICT_TOKEN_" + Marshal.GetLastWin32Error());
+            record.Stage = "restricted-token-default-dacl";
+            record.DefaultDaclCorrection = CorrectOwnedRestrictedDefaultDacl(restricted, original);
+            record.Stage = "restricted-token-medium-integrity";
             var mediumSid = new SecurityIdentifier("S-1-16-8192"); byte[] mediumBytes = new byte[mediumSid.BinaryLength]; mediumSid.GetBinaryForm(mediumBytes, 0);
             int size = Marshal.SizeOf<SidAndAttributes>(); label = Marshal.AllocHGlobal(size + mediumBytes.Length); Marshal.Copy(mediumBytes, 0, IntPtr.Add(label, size), mediumBytes.Length);
             var mandatory = new SidAndAttributes { Sid = IntPtr.Add(label, size), Attributes = 0x20 }; Marshal.StructureToPtr(mandatory, label, false);
@@ -1251,6 +1301,7 @@ function Save-ChildDiagnostics($Child) {
     if($null -ne $Child.RestrictedLaunch){
         $diagnostic['commandKind']=$Child.RestrictedLaunch.CommandKind
         $diagnostic['suspendedTokenProof']=$Child.RestrictedLaunch.SuspendedTokenProof
+        $diagnostic['restrictedTokenDefaultDaclCorrection']=$Child.RestrictedLaunch.DefaultDaclCorrection
         if($Child.RestrictedLaunch.CommandKind -ceq 'version-debug'){
             $diagnostic['startupDebug']=[ordered]@{outcome=$Child.RestrictedLaunch.DebugOutcome;ownExitObserved=$Child.RestrictedLaunch.DebugExitObserved;cleanupVerified=$Child.RestrictedLaunch.DebugCleanupVerified;forcedTermination=$Child.RestrictedLaunch.DebugForcedTermination;events=$Child.RestrictedLaunch.DebugEvents.ToArray();targetMemoryRead=$false;debugStringPayloadRead=$false;providerConfigurationLoaded=$false;debuggerChangesLabeled=$true}
         }
