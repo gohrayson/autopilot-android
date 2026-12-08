@@ -85,6 +85,9 @@ namespace Autopilot.Tun {
     [DllImport("iphlpapi.dll")] static extern uint GetIpInterfaceEntry(ref IpInterfaceRow row);
     public static string Full(string path) {if(String.IsNullOrEmpty(path)||path.Length>2048||path.IndexOf('\0')>=0||path.StartsWith("\\\\",StringComparison.Ordinal)||path.IndexOf(':')!=1)throw new IOException("NONCANONICAL_PATH");var full=System.IO.Path.GetFullPath(path);if(!String.Equals(path,full,StringComparison.OrdinalIgnoreCase))throw new IOException("NONCANONICAL_PATH");return full.TrimEnd('\\');}
     public static bool SamePath(string a,string b){return String.Equals(a,b,StringComparison.OrdinalIgnoreCase);}
+    // PowerShell converts $null to string.Empty for a string parameter. Keep
+    // no-expected-identity calls distinct so only C# supplies the null sentinel.
+    public static FilePin Pin(string path,bool directory){return Pin(path,directory,null);}
     public static FilePin Pin(string path,bool directory,string expected) {
       path=Full(path);var handle=CreateFile(path,0x80000000u,directory?3u:1u,IntPtr.Zero,3,directory?0x02200000u:0x00200000u,IntPtr.Zero);
       if(handle.IsInvalid)throw new IOException("PATH_OPEN_FAILED");FileInformation info;

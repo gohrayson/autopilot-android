@@ -158,15 +158,15 @@ try {
     @{source=$manifestPath;target='service-manifest.json';hash=$cfg.expectedManifestSha256}
   )
   $payloadStages=@('payload-service','payload-native','payload-geoip','payload-contract','payload-product','payload-manifest');$payloadIndex=0
-  foreach($entry in $payloads){$stage=$payloadStages[$payloadIndex++];Trusted-Installed $entry.source $false;$pin=[Autopilot.Tun.WinGuard]::Pin($entry.source,$false,$null);$pins.Add($pin);$entry.bytes=[IO.File]::ReadAllBytes($entry.source);if((Hash-Bytes $entry.bytes) -cne $entry.hash){throw 'SETUP_PAYLOAD_CHANGED'}}
+  foreach($entry in $payloads){$stage=$payloadStages[$payloadIndex++];Trusted-Installed $entry.source $false;$pin=[Autopilot.Tun.WinGuard]::Pin($entry.source,$false);$pins.Add($pin);$entry.bytes=[IO.File]::ReadAllBytes($entry.source);if((Hash-Bytes $entry.bytes) -cne $entry.hash){throw 'SETUP_PAYLOAD_CHANGED'}}
   if($payloads[1].bytes.Length -ne 60469248){throw 'SETUP_NATIVE_SIZE'}
   $stage='contract-validation';[Autopilot.Tun.TunConfiguration]::ValidateRpcContract($payloads[3].bytes)
   $stage='app-identity-pins';$clientSource=Join-Path $assetRoot 'AutopilotTunClient.exe';Trusted-Installed $clientSource $false
-  foreach($entry in @(@{path=$appExe},@{path=$appAsar},@{path=$clientSource})){$pin=[Autopilot.Tun.WinGuard]::Pin($entry.path,$false,$null);$pins.Add($pin);$entry.identity=$pin.Identity;$entry.hash=[Autopilot.Tun.WinGuard]::Hash($entry.path);if($entry.path -ieq $appExe){$appIdentity=$entry.identity;$appHash=$entry.hash}elseif($entry.path -ieq $appAsar){$asarIdentity=$entry.identity;$asarHash=$entry.hash}else{$clientIdentity=$entry.identity;$clientHash=$entry.hash}}
+  foreach($entry in @(@{path=$appExe},@{path=$appAsar},@{path=$clientSource})){$pin=[Autopilot.Tun.WinGuard]::Pin($entry.path,$false);$pins.Add($pin);$entry.identity=$pin.Identity;$entry.hash=[Autopilot.Tun.WinGuard]::Hash($entry.path);if($entry.path -ieq $appExe){$appIdentity=$entry.identity;$appHash=$entry.hash}elseif($entry.path -ieq $appAsar){$asarIdentity=$entry.identity;$asarHash=$entry.hash}else{$clientIdentity=$entry.identity;$clientHash=$entry.hash}}
   if($clientHash -cne $manifest.clientHash){throw 'SETUP_CLIENT_HASH'}
   $stage='programdata-root';$programData=[Environment]::GetFolderPath('CommonApplicationData');$pins.Add([AutopilotTunSetupNative]::PinDirectory($programData))
-  foreach($folder in @((Join-Path $programData 'Autopilot'),(Join-Path $programData 'Autopilot\TunService'))){[Autopilot.Tun.WinGuard]::MakeAdminDirectory($folder);$pins.Add([Autopilot.Tun.WinGuard]::Pin($folder,$true,$null))}
-  $stage='programdata-user';$destination=Join-Path $programData ('Autopilot\TunService\'+$sidHash);[Autopilot.Tun.WinGuard]::MakeAdminDirectory($destination);$pins.Add([Autopilot.Tun.WinGuard]::Pin($destination,$true,$null))
+  foreach($folder in @((Join-Path $programData 'Autopilot'),(Join-Path $programData 'Autopilot\TunService'))){[Autopilot.Tun.WinGuard]::MakeAdminDirectory($folder);$pins.Add([Autopilot.Tun.WinGuard]::Pin($folder,$true))}
+  $stage='programdata-user';$destination=Join-Path $programData ('Autopilot\TunService\'+$sidHash);[Autopilot.Tun.WinGuard]::MakeAdminDirectory($destination);$pins.Add([Autopilot.Tun.WinGuard]::Pin($destination,$true))
   $expectedBinary='"'+(Join-Path $destination 'AutopilotTunService.exe')+'" "'+(Join-Path $destination 'config.json')+'"'
   $stage='existing-service';$existing=Get-Service -Name $serviceName -ErrorAction SilentlyContinue
   if($existing){$serviceInfo=Get-CimInstance Win32_Service -Filter "Name='$serviceName'";if($serviceInfo.PathName -cne $expectedBinary -or $serviceInfo.StartName -cne 'LocalSystem'){throw 'SETUP_EXISTING_SERVICE_IDENTITY'};if($existing.Status -ne 'Stopped'){Assert-Parent;Stop-Service -Name $serviceName -ErrorAction Stop;$existing.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(35))}}

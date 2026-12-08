@@ -1640,15 +1640,15 @@ function Build-CaptureProfile([string]$Label, [string]$DeviceName, [int]$Control
 }
 function Copy-CaptureReloadProfile([string]$Profile, [string]$CaptureHome, [string]$Label) {
     if($Label -cnotmatch '^[a-z0-9][a-z0-9-]{0,39}$'){throw 'Capture reload label rejected.'}
-    $source=Assert-LabPath $Profile;$home=Assert-LabPath $CaptureHome
+    $source=Assert-LabPath $Profile;$captureHomePath=Assert-LabPath $CaptureHome
     $expectedSource=[IO.Path]::GetFullPath((Join-Path $lab "$Label-config.json"))
     if(-not [string]::Equals($source,$expectedSource,[StringComparison]::OrdinalIgnoreCase) -or
-        -not [string]::Equals([IO.Path]::GetDirectoryName($home),$lab,[StringComparison]::OrdinalIgnoreCase) -or
-        [IO.Path]::GetFileName($home) -cnotin @('capture-stop','capture-capture-crash','capture-backend-crash')){throw 'Capture reload source/home ownership rejected.'}
-    $sourceItem=Get-Item -LiteralPath $source;$homeItem=Get-Item -LiteralPath $home
+        -not [string]::Equals([IO.Path]::GetDirectoryName($captureHomePath),$lab,[StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetFileName($captureHomePath) -cnotin @('capture-stop','capture-capture-crash','capture-backend-crash')){throw 'Capture reload source/home ownership rejected.'}
+    $sourceItem=Get-Item -LiteralPath $source;$homeItem=Get-Item -LiteralPath $captureHomePath
     if($sourceItem.PSIsContainer -or $sourceItem.Length -gt 1MB -or -not $homeItem.PSIsContainer){throw 'Capture reload requires a bounded compiler output and an owned capture home.'}
-    $target=Assert-LabPath (Join-Path $home "$Label-config.json")
-    if(-not $target.StartsWith($home+'\',[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $target)){throw 'Capture reload destination is not fresh inside its owned home.'}
+    $target=Assert-LabPath (Join-Path $captureHomePath "$Label-config.json")
+    if(-not $target.StartsWith($captureHomePath+'\',[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $target)){throw 'Capture reload destination is not fresh inside its owned home.'}
     $sourceSha=Get-Sha $source
     # The native explicit-path reload deliberately accepts only paths beneath
     # its own -d home. Keep that boundary; copy identical compiler bytes there.
