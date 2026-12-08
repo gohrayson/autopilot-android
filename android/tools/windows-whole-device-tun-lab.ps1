@@ -672,7 +672,21 @@ public static class RestrictedBackend {
     public static Dictionary<string, object> Token(Process process) {
         IntPtr token; if (!OpenProcessToken(process.Handle, 8, out token)) throw new IOException("READ_CHILD_TOKEN");
         try {
-            bool admin; using (var identity = new WindowsIdentity(token)) admin = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+            // Observe the actual queried token's enabled groups. Constructing a
+            // WindowsIdentity/WindowsPrincipal may duplicate/impersonate a token;
+            // this handle deliberately has TOKEN_QUERY only.
+            int groupBytes; GetTokenInformation(token, 2, IntPtr.Zero, 0, out groupBytes);
+            if (groupBytes < 8 || groupBytes > 65536) throw new IOException("TOKEN_GROUPS_BOUND");
+            IntPtr groups = Marshal.AllocHGlobal(groupBytes); bool admin = false;
+            try {
+                if (!GetTokenInformation(token, 2, groups, groupBytes, out groupBytes)) throw new IOException("READ_TOKEN_GROUPS_" + Marshal.GetLastWin32Error());
+                int count = Marshal.ReadInt32(groups), stride = Marshal.SizeOf<SidAndAttributes>();
+                if (count < 0 || count > 4096 || 8 + count * stride > groupBytes) throw new IOException("TOKEN_GROUPS_LAYOUT");
+                for (int i = 0; i < count; i++) {
+                    var entry = Marshal.PtrToStructure<SidAndAttributes>(IntPtr.Add(groups, 8 + i * stride));
+                    if (new SecurityIdentifier(entry.Sid).Value == "S-1-5-32-544" && (entry.Attributes & 4) != 0 && (entry.Attributes & 16) == 0) admin = true;
+                }
+            } finally { Marshal.FreeHGlobal(groups); }
             int required; GetTokenInformation(token, 25, IntPtr.Zero, 0, out required); if (required < 8 || required > 65536) throw new IOException("TOKEN_INTEGRITY_BOUND");
             IntPtr data = Marshal.AllocHGlobal(required); try {
                 if (!GetTokenInformation(token, 25, data, required, out required)) throw new IOException("READ_TOKEN_INTEGRITY");
