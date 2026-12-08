@@ -75,6 +75,30 @@ public class SelectionPolicyTest {
         h.servicesAt=later;h.chatgpt="unknown";assertFalse(h.qualified(later));assertTrue(h.retainSelectedTransport(later));
         assertFalse(h.retainSelectedTransport(later+45_001));h.applicationFailed(later);assertFalse(h.retainSelectedTransport(later));
     }
+    @Test public void expiryAndMissingEvidenceArePendingWhileFreshNegativesRemainFailures(){
+        var h=node("active","JP",100);long expires=NOW+SelectionPolicy.SERVICE_TTL;
+        h.transportVerified(expires,222);assertTrue(h.qualified(expires));assertTrue(h.servicesFresh(expires));
+        long later=expires+1;h.transportVerified(later,222);
+        assertFalse(h.qualified(later));assertTrue(h.retainSelectedTransport(later));assertTrue(h.serviceChecksStale(later));
+        assertTrue(h.serviceChecksPending(later));assertFalse(h.serviceChecksFailed(later));
+        h.claude="blocked";assertFalse("Expired negatives are not current failures",h.serviceChecksFailed(later));
+        h.servicesAt=later;assertTrue(h.serviceChecksFailed(later));assertFalse(h.serviceChecksPending(later));assertFalse(h.qualified(later));
+        h.claude="unknown";assertFalse(h.serviceChecksFailed(later));assertTrue(h.serviceChecksPending(later));assertFalse(h.qualified(later));
+        h.servicesAt=0;assertTrue(h.serviceChecksPending(later));assertFalse(h.serviceChecksStale(later));assertFalse(h.serviceChecksFailed(later));
+        h.servicesAt=later+1;assertTrue(h.serviceChecksStale(later));assertTrue(h.serviceChecksPending(later));assertFalse(h.serviceChecksFailed(later));
+    }
+    @Test public void refreshCadenceCapsLongSettingsAndChecksNewRequiredServicesImmediately(){
+        var h=node("active","JP",100);long interval=SelectionPolicy.serviceRefreshInterval(86_400_000);
+        assertEquals(SelectionPolicy.SERVICE_TTL-ProductContract.policyLong("transportRetentionMs"),interval);
+        assertFalse(h.serviceVerificationDue(NOW+interval-1,86_400_000));assertTrue(h.serviceVerificationDue(NOW+interval,86_400_000));
+        assertTrue("Refresh starts with time left before TTL",interval<SelectionPolicy.SERVICE_TTL);
+        assertEquals(15_000,SelectionPolicy.serviceRefreshInterval(15_000));
+        assertFalse(h.serviceVerificationDue(NOW+14_999,15_000));assertTrue(h.serviceVerificationDue(NOW+15_000,15_000));
+        h.configure(3000,List.of("claude"));h.chatgpt="not-required";assertFalse(h.serviceVerificationDue(NOW+1,86_400_000));
+        h.configure(3000,List.of("claude","chatgpt"));assertTrue(h.serviceVerificationDue(NOW+1,86_400_000));
+        assertFalse(h.qualified(NOW+1));assertTrue(h.serviceChecksPending(NOW+1));assertFalse(h.serviceChecksFailed(NOW+1));
+        h.servicesAt=0;assertTrue(h.serviceVerificationDue(NOW+1,86_400_000));
+    }
     @Test public void selectedTransportRetentionStillRequiresMeasuredLatencyBelowConfiguredCeiling(){
         var h=node("active","JP",100);h.transportVerified(NOW+1,3000);assertFalse(h.retainSelectedTransport(NOW+1));
         h.transportVerified(NOW+2,2999);assertTrue(h.retainSelectedTransport(NOW+2));

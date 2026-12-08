@@ -29,10 +29,80 @@ test('device guard admits only one online emulator and rejects physical, multipl
 test('route receipts reject skips, missing rejection invalidation, untrusted successes and any application bytes', () => {
   runner.validateInstrumentation(log, evidence);
   for (const changed of [log.replace('OK (1 test)', 'OK (0 tests)'), log.replace('rejectInvalidates=true', 'rejectInvalidates=false'),
+    log.replace('ownUid=10001', 'ownUid=0'),
     log.replace('INSTRUMENTATION_CODE: -1', 'INSTRUMENTATION_CODE: 0'), log + 'INSTRUMENTATION_STATUS_CODE: -4\n']) assert.throws(() => runner.validateInstrumentation(changed, evidence), /evidence missing/);
   for (const patch of [{ trustedHandshakes: 3 }, { rejectedHandshakes: 0 }, { untrustedHandshakes: 1 }, { unexpectedApplicationBytes: 1 }, { deniedSni: 1 }, { ownedOfflineOrigin: false }]) {
     assert.throws(() => runner.validateInstrumentation(log, { ...evidence, ...patch }), /evidence missing/);
   }
+  assert.throws(() => runner.validateInstrumentation(log, evidence, 10002), /evidence missing/);
+});
+
+function fakeAdb(options = {}) {
+  const calls = []; let currentUid = options.uid ?? 2000;
+  return { calls, get uid() { return currentUid; }, async adb(...args) {
+    const command = args.join(' '); calls.push(command);
+    if (command === 'shell getprop ro.debuggable') return options.debuggable ?? '1\n';
+    if (command === 'shell getprop ro.kernel.qemu') return options.qemu ?? '1\n';
+    if (command === 'shell id -u') return String(currentUid) + '\n';
+    if (command === 'wait-for-device') return '';
+    if (command === 'root') {
+      if (!options.refuseRoot) currentUid = 0;
+      if (options.errorAfterRoot) throw new Error('Synthetic adb client disconnected after daemon restart');
+      return options.refuseRoot ? 'adbd cannot run as root in production builds' : 'restarting adbd as root';
+    }
+    if (command === 'unroot') { if (!options.refuseUnroot) currentUid = 2000; return 'restarting adbd as non root'; }
+    throw new Error('Unexpected synthetic adb command: ' + command);
+  } };
+}
+
+test('debuggable QEMU adbd privilege is leased before TLS443 and restored to the original shell UID', async () => {
+  const mock = fakeAdb(), lease = runner.createAdbdLease(mock.adb, 'emulator-5554');
+  await lease.acquire(); assert.equal(lease.state.originalUid, 2000); assert.equal(mock.uid, 0); assert.equal(lease.state.changed, true);
+  assert.deepEqual(mock.calls, ['shell getprop ro.debuggable', 'shell getprop ro.kernel.qemu', 'shell id -u', 'root', 'wait-for-device', 'shell id -u']);
+  await lease.restore(); assert.equal(mock.uid, 2000); assert.equal(lease.state.restored, true);
+  assert.deepEqual(mock.calls.slice(-3), ['unroot', 'wait-for-device', 'shell id -u']);
+});
+
+test('already-rooted adbd is verified and never unrooted by a lease that did not change it', async () => {
+  const mock = fakeAdb({ uid: 0 }), lease = runner.createAdbdLease(mock.adb, 'emulator-5554');
+  await lease.acquire(); await lease.restore();
+  assert.equal(lease.state.changed, false); assert.equal(lease.state.restored, true);
+  assert.equal(mock.calls.some(command => command === 'root' || command === 'unroot'), false); assert.equal(mock.uid, 0);
+});
+
+test('physical, production, non-QEMU and refused-root states fail without privilege fallback or skip', async () => {
+  assert.throws(() => runner.createAdbdLease(async () => assert.fail('Physical adb must not be queried'), 'phone-serial'), /selected emulator/);
+  for (const options of [{ debuggable: '0' }, { qemu: '0' }, { uid: 3000 }, { refuseRoot: true }]) {
+    const mock = fakeAdb(options), lease = runner.createAdbdLease(mock.adb, 'emulator-5554');
+    await assert.rejects(lease.acquire(), /debuggable|UID|refused/);
+    await lease.restore(); assert.equal(mock.calls.includes('unroot'), false);
+    if (!options.refuseRoot) assert.equal(mock.calls.includes('root'), false);
+  }
+});
+
+test('restart errors and fixture cleanup failures still restore only the changed daemon after owned resources', async () => {
+  const disconnected = fakeAdb({ errorAfterRoot: true }), partial = runner.createAdbdLease(disconnected.adb, 'emulator-5554');
+  await assert.rejects(partial.acquire(), /disconnected/); await partial.restore();
+  assert.equal(disconnected.uid, 2000); assert.equal(partial.state.changed, true); assert.equal(partial.state.restored, true);
+  const mock = fakeAdb(), lease = runner.createAdbdLease(mock.adb, 'emulator-5554'), order = [];
+  await lease.acquire();
+  const failures = await runner.cleanupOwnedFixture({
+    debugProfile: async () => { order.push('debug'); throw new Error('synthetic stop failure'); },
+    reverse: async () => { order.push('reverse'); throw new Error('synthetic reverse failure'); },
+    origin: async () => { order.push('origin'); throw new Error('synthetic origin failure'); },
+    adbd: async () => { order.push('adbd'); await lease.restore(); },
+  });
+  assert.deepEqual(order, ['debug', 'reverse', 'origin', 'adbd']);
+  assert.deepEqual(failures.map(failure => failure.step), ['debugProfile', 'reverse', 'origin']);
+  assert.equal(mock.uid, 2000); assert.equal(lease.state.restored, true);
+});
+
+test('refused privilege restoration is a cleanup failure, never a successful receipt', async () => {
+  const mock = fakeAdb({ refuseUnroot: true }), lease = runner.createAdbdLease(mock.adb, 'emulator-5554');
+  await lease.acquire();
+  const failures = await runner.cleanupOwnedFixture({ adbd: () => lease.restore() });
+  assert.equal(failures.length, 1); assert.equal(failures[0].step, 'adbd');
+  assert.match(failures[0].message, /not restored/); assert.equal(lease.state.restored, false);
 });
 
 function connect(port, servername, ca) {

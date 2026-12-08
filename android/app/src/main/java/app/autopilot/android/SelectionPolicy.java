@@ -6,6 +6,8 @@ import java.util.*;
 public final class SelectionPolicy {
     public static final long LATENCY_TTL=ProductContract.policyLong("latencyTtlMs"),SERVICE_TTL=ProductContract.policyLong("serviceTtlMs"),DWELL=ProductContract.defaults().optLong("minDwellMs");
     private SelectionPolicy() {}
+    /** Leave the existing transport-retention window for a refresh to finish before evidence expires. */
+    public static long serviceRefreshInterval(long configuredMillis){return Math.max(1,Math.min(configuredMillis,SERVICE_TTL-Math.min(SERVICE_TTL/2,ProductContract.policyLong("transportRetentionMs"))));}
     public static final class Health {
         public final String id,name,country;
         public long latencyAt,servicesAt,appFailureUntil,appVerifiedAt,transportAt;
@@ -38,10 +40,18 @@ public final class SelectionPolicy {
         }
         public int score(){double score=score(Math.max(scoreAt,transportAt));return Double.isFinite(score)?(int)Math.round(score):Integer.MAX_VALUE;}
         public String verdict(String service){return "claude".equals(service)?claude:"chatgpt".equals(service)?chatgpt:gemini;}
+        List<String> requiredServices(){return required;}
         public boolean latencyFresh(long now){return latency>0&&latency<maxLatency&&now>=latencyAt&&now-latencyAt<=LATENCY_TTL;}
         public boolean qualified(long now){return !appRejected&&eligibleForProof(now);}
         public boolean connectionFresh(long now){return latencyFresh(now)||applicationLatency>0&&applicationLatency<maxLatency&&now>=transportAt&&now-transportAt<=LATENCY_TTL;}
-        public boolean eligibleForProof(long now){return !excluded(country)&&now>=appFailureUntil&&connectionFresh(now)&&now>=servicesAt&&now-servicesAt<=SERVICE_TTL&&required.stream().allMatch(s->usable(verdict(s)));}
+        public boolean servicesFresh(long now){return servicesAt>0&&now>=servicesAt&&now-servicesAt<=SERVICE_TTL;}
+        public boolean serviceChecksStale(long now){return servicesAt>0&&!servicesFresh(now);}
+        public boolean serviceChecksVerified(long now){return servicesFresh(now)&&required.stream().allMatch(s->usable(verdict(s)));}
+        /** Only a fresh, explicit negative is failure evidence. Unknown remains inconclusive. */
+        public boolean serviceChecksFailed(long now){return servicesFresh(now)&&required.stream().anyMatch(s->"blocked".equals(verdict(s))||"error".equals(verdict(s)));}
+        public boolean serviceChecksPending(long now){return !serviceChecksFailed(now)&&!serviceChecksVerified(now);}
+        public boolean serviceVerificationDue(long now,long configuredMillis){return servicesAt<=0||now<servicesAt||now-servicesAt>=serviceRefreshInterval(configuredMillis)||required.stream().anyMatch(s->"not-required".equals(verdict(s)));}
+        public boolean eligibleForProof(long now){return !excluded(country)&&now>=appFailureUntil&&connectionFresh(now)&&serviceChecksVerified(now);}
         public void applicationFailed(long now){appRejected=true;appFailures=Math.min(4,appFailures+1);appFailureUntil=now+Math.min(ProductContract.policyLong("cooldownMaxMs"),ProductContract.policyLong("cooldownBaseMs")<<(appFailures-1));healthySince=lastHealthyAt=0;}
         /** Fresh candidate proof clears rejection, but retains the escalation history. */
         public void applicationVerified(long now){appRejected=false;appFailureUntil=0;appVerifiedAt=now;healthySince=lastHealthyAt=0;}

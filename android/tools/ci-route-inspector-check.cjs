@@ -27,6 +27,59 @@ function emulatorSerial(stdout) {
   return devices[0].split(/\s/)[0];
 }
 
+function createAdbdLease(adb, serial) {
+  if (!/^emulator-\d+$/.test(serial)) throw new Error('Adbd privilege changes require the selected emulator.');
+  const state = { originalUid: null, privilegedUid: null, changed: false, rootAttempted: false, restored: false };
+  const uid = async () => {
+    const text = (await adb('shell', 'id', '-u')).trim();
+    if (!/^(?:0|2000)$/.test(text)) throw new Error('Unexpected adbd shell UID.');
+    return Number(text);
+  };
+  return { state, async acquire() {
+    const debuggable = (await adb('shell', 'getprop', 'ro.debuggable')).trim();
+    const qemu = (await adb('shell', 'getprop', 'ro.kernel.qemu')).trim();
+    if (debuggable !== '1' || qemu !== '1') throw new Error('Owned privileged reverse requires a debuggable QEMU emulator image.');
+    state.originalUid = await uid();
+    if (state.originalUid !== 0) {
+      state.rootAttempted = true;
+      await adb('root');
+      await adb('wait-for-device');
+      state.privilegedUid = await uid();
+      state.changed = state.privilegedUid === 0;
+      if (!state.changed) throw new Error('Adbd root was refused; owned TLS443 reverse cannot run.');
+    } else state.privilegedUid = 0;
+    return state;
+  }, async restore() {
+    // A failed root request may have restarted the daemon before the client
+    // reported an error. Re-read its UID; never unroot without an observed
+    // change from this lease's recorded unprivileged original state.
+    if (state.originalUid === 2000 && state.rootAttempted && !state.changed) {
+      await adb('wait-for-device');
+      const current = await uid();
+      state.privilegedUid = current;
+      if (current === 0) state.changed = true;
+      else if (current !== state.originalUid) throw new Error('Cannot verify unchanged adbd UID.');
+    }
+    if (state.changed) {
+      await adb('unroot');
+      await adb('wait-for-device');
+      if (await uid() !== state.originalUid) throw new Error('Original adbd UID was not restored.');
+    } else if (state.originalUid === 0) {
+      await adb('wait-for-device');
+      if (await uid() !== state.originalUid) throw new Error('Original rooted adbd UID changed unexpectedly.');
+    }
+    state.restored = state.originalUid !== null;
+  } };
+}
+
+async function cleanupOwnedFixture(actions) {
+  const failures = [];
+  for (const step of ['debugProfile', 'reverse', 'origin', 'adbd']) {
+    try { await actions[step]?.(); } catch (error) { failures.push({ step, message: error.message }); }
+  }
+  return failures;
+}
+
 async function createOwnedOrigin(contents) {
   const fixtures = validateFixtureSet(name => contents.get(name));
   const directory = 'android/source-fixtures/route-inspector/';
@@ -61,12 +114,14 @@ async function createOwnedOrigin(contents) {
   } };
 }
 
-function validateInstrumentation(log, evidence) {
+function validateInstrumentation(log, evidence, expectedAppUid) {
+  const appUid = Number(/\bownUid=(\d+)\b/.exec(log)?.[1]);
   if (!/^OK \(1 test\)\s*$/m.test(log) || !/^INSTRUMENTATION_CODE: -1\s*$/m.test(log)
       || /FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed|There (?:was|were) \d+ failures?|INSTRUMENTATION_STATUS_CODE: -(?:3|4)\b|AssumptionViolatedException/.test(log)
       || !log.includes('ANDROID_ROUTE_INSPECTOR_ACCEPTED')
       || !log.includes('direct=true vpn=true rulesChangeInvalidates=true unrelatedConnectionPreserved=true exactInboundAndSource=true trustedTls=true untrustedTlsRejected=true ownedOfflineOrigin=true')
       || !log.includes('rejectInvalidates=true') || !log.includes('otherAppTunVerified=false') || evidence.ownedOfflineOrigin !== true
+      || !Number.isSafeInteger(appUid) || appUid < 10000 || (expectedAppUid !== undefined && appUid !== expectedAppUid)
       || !['trustedHandshakes', 'rejectedHandshakes', 'untrustedHandshakes', 'deniedSni', 'unexpectedApplicationBytes'].every(key => Number.isSafeInteger(evidence[key]) && evidence[key] >= 0)
       || evidence.trustedHandshakes < 4 || evidence.rejectedHandshakes < 1 || evidence.untrustedHandshakes !== 0 || evidence.deniedSni !== 0 || evidence.unexpectedApplicationBytes !== 0) throw new Error('Exact route method, no-skip, native route or strict owned TLS evidence missing.');
 }
@@ -80,9 +135,12 @@ async function main(project = path.resolve(process.argv[2] || path.join(__dirnam
   await fs.writeFile(path.join(output, 'route-inspector-source-fixtures.json'), JSON.stringify(SOURCE_FIXTURES, null, 2));
   const serial = emulatorSerial((await execute('adb', ['devices'])).stdout);
   const adb = async (...args) => (await execute('adb', ['-s', serial, ...args], { timeout: 90000, maxBuffer: 4 * 1024 * 1024, windowsHide: true })).stdout;
+  const adbd = createAdbdLease(adb, serial);
   let origin, reversed = false, selected = false, cleanupFailed = false, log = '';
   try {
     if ((await adb('reverse', '--list')).split(/\r?\n/).some(line => /\btcp:443\b/.test(line))) throw new Error('Owned fixture will not replace an existing reverse mapping.');
+    await adbd.acquire();
+    console.log('OWNED_ROUTE_ADBD_PRIVILEGE originalUid=' + adbd.state.originalUid + ' reverseUid=' + adbd.state.privilegedUid + ' changed=' + adbd.state.changed);
     origin = await createOwnedOrigin(fixtures);
     await adb('reverse', 'tcp:443', 'tcp:' + origin.server.address().port); reversed = true;
     for (const file of ['app/build/outputs/apk/debug/app-debug.apk', 'app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk']) {
@@ -91,6 +149,9 @@ async function main(project = path.resolve(process.argv[2] || path.join(__dirnam
     if (APP !== 'app.autopilot.android.debug' || !/^emulator-\d+$/.test(serial)) throw new Error('Disposable debug profile guard failed.');
     if (!(await adb('shell', 'pm', 'clear', APP)).includes('Success')) throw new Error('Could not clear disposable debug profile.');
     selected = true;
+    const appUidText = (await adb('shell', 'run-as', APP, 'id', '-u')).trim();
+    if (!/^\d+$/.test(appUidText) || !Number.isSafeInteger(Number(appUidText)) || Number(appUidText) < 10000) throw new Error('Route instrumentation app must retain its ordinary sandbox UID.');
+    origin.evidence.appUid = Number(appUidText);
     // Seed only this cleared debug profile before Application.onCreate; avoid
     // an unrelated automatic public updater check during the offline fixture.
     const preferences = '<?xml version="1.0" encoding="utf-8"?><map><boolean name="automaticChecks" value="false"/><boolean name="wifiDownloads" value="false"/><boolean name="automaticInstalls" value="false"/></map>';
@@ -104,22 +165,35 @@ async function main(project = path.resolve(process.argv[2] || path.join(__dirnam
       log = result.stdout + result.stderr;
     } catch (error) { log = String(error.stdout || '') + String(error.stderr || ''); throw new Error('Route instrumentation failed: ' + log.slice(-4000)); }
     finally { await fs.writeFile(path.join(output, 'route-inspector-runtime.log'), log); process.stdout.write(log); }
-    validateInstrumentation(log, origin.evidence);
+    validateInstrumentation(log, origin.evidence, Number(appUidText));
   } finally {
-    if (selected) try { await adb('shell', 'am', 'force-stop', APP); } catch { console.error('Owned debug fixture stop failed'); cleanupFailed = true; }
-    if (reversed) try {
-      await adb('reverse', '--remove', 'tcp:443');
-      if ((await adb('reverse', '--list')).split(/\r?\n/).some(line => /\btcp:443\b/.test(line))) throw new Error('Reverse mapping remains.');
-    } catch { console.error('Owned reverse cleanup failed'); cleanupFailed = true; }
-    if (origin) {
-      try { await origin.close(); } catch { console.error('Owned TLS origin cleanup failed'); cleanupFailed = true; }
-      await fs.writeFile(path.join(output, 'route-inspector-origin.json'), JSON.stringify(origin.evidence, null, 2));
-    }
+    const failures = await cleanupOwnedFixture({
+      debugProfile: async () => {
+        if (!selected) return;
+        await adb('shell', 'am', 'force-stop', APP);
+        if (!(await adb('shell', 'pm', 'clear', APP)).includes('Success')) throw new Error('Owned debug profile cleanup failed.');
+      },
+      reverse: async () => {
+        if (!reversed) return;
+        await adb('reverse', '--remove', 'tcp:443');
+        if ((await adb('reverse', '--list')).split(/\r?\n/).some(line => /\btcp:443\b/.test(line))) throw new Error('Owned reverse mapping remains.');
+      },
+      origin: async () => {
+        if (!origin) return;
+        try { await origin.close(); }
+        finally { await fs.writeFile(path.join(output, 'route-inspector-origin.json'), JSON.stringify(origin.evidence, null, 2)); }
+      },
+      adbd: () => adbd.restore(),
+    });
+    for (const failure of failures) console.error('Owned fixture cleanup failed: ' + failure.step + ': ' + failure.message);
+    cleanupFailed = failures.length > 0;
+    try { await fs.writeFile(path.join(output, 'route-inspector-adbd.json'), JSON.stringify({ ...adbd.state, cleanupFailures: failures }, null, 2)); }
+    catch { console.error('Adbd privilege evidence could not be saved'); cleanupFailed = true; }
   }
   if (cleanupFailed) throw new Error('Owned route fixture cleanup did not pass.');
-  const receipt = 'ANDROID_ROUTE_INSPECTOR_RECEIPT tests=1 expected=1 failures=0 errors=0 skipped=0 observedDirect=true observedVpn=true rulesChange=true rejectInvalidates=true ownUidLoopback=true ownedOfflineOrigin=true platformTls=true untrustedTlsRejected=true websiteHttpBytes=0 isolatedDebugProfile=true routeInspectorOwned=true fixtureCleanup=true otherAppTunVerified=false\n';
+  const receipt = 'ANDROID_ROUTE_INSPECTOR_RECEIPT tests=1 expected=1 failures=0 errors=0 skipped=0 observedDirect=true observedVpn=true rulesChange=true rejectInvalidates=true ownUidLoopback=true appUidOrdinary=true ownedOfflineOrigin=true platformTls=true untrustedTlsRejected=true websiteHttpBytes=0 isolatedDebugProfile=true routeInspectorOwned=true fixtureCleanup=true adbdPrivilegeRestored=true otherAppTunVerified=false\n';
   process.stdout.write(receipt); await fs.writeFile(path.join(output, 'route-inspector-receipt.txt'), receipt);
 }
 
-module.exports = { METHOD, CLASS, HOST, UNTRUSTED_HOST, sourceCatalog, emulatorSerial, createOwnedOrigin, validateInstrumentation, main };
+module.exports = { METHOD, CLASS, HOST, UNTRUSTED_HOST, sourceCatalog, emulatorSerial, createAdbdLease, cleanupOwnedFixture, createOwnedOrigin, validateInstrumentation, main };
 if (require.main === module) main().catch(error => { console.error(error.stack || error.message); process.exitCode = 1; });

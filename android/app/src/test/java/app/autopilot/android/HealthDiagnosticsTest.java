@@ -54,13 +54,13 @@ public class HealthDiagnosticsTest {
     }
     private JSONObject row(String provider,int latency,long latencyAt,String code)throws Exception{
         return new JSONObject().put("provider",provider).put("latency",latency).put("latencyAt",latencyAt).put("latencyCode",code)
-            .put("name",SECRET).put("config",SECRET);
+            .put("serviceChecksPending",true).put("name",SECRET).put("config",SECRET);
     }
     @Test public void providerSummarySeparatesUntestedFailedStaleAndServiceChecks()throws Exception{
         JSONArray rows=new JSONArray().put(row("v1vpn",-1,0,"NOT_TESTED")).put(row("v1vpn",-1,12,"LATENCY_FAILED"))
             .put(row("v1vpn",42,13,"LATENCY_OK").put("latencyFresh",true))
-            .put(row("v1vpn",54,14,"LATENCY_OK").put("latencyFresh",true).put("servicesAt",14).put("qualified",true))
-            .put(row("octohide",88,15,"LATENCY_OK").put("latencyFresh",false).put("servicesAt",15))
+            .put(row("v1vpn",54,14,"LATENCY_OK").put("latencyFresh",true).put("servicesAt",14).put("qualified",true).put("serviceChecksVerified",true).put("serviceChecksPending",false))
+            .put(row("octohide",88,15,"LATENCY_OK").put("latencyFresh",false).put("servicesAt",15).put("serviceChecksStale",true))
             .put(row("onevpn",33,17,"LATENCY_OK").put("latencyFresh",true))
             .put(row(SECRET,-1,16,SECRET));
         JSONArray summary=HealthDiagnostics.providers(rows);java.util.Map<String,JSONObject> providers=new java.util.HashMap<>();
@@ -68,9 +68,24 @@ public class HealthDiagnosticsTest {
         JSONObject one=providers.get("v1vpn"),octo=providers.get("octohide"),other=providers.get("other");
         assertEquals(1,providers.get("onevpn").getInt("loaded"));assertEquals(1,providers.get("onevpn").getInt("latencyPassed"));
         assertEquals("v1vpn",one.getString("provider"));assertEquals(4,one.getInt("loaded"));assertEquals(3,one.getInt("tested"));assertEquals(1,one.getInt("notTested"));
-        assertEquals(2,one.getInt("latencyPassed"));assertEquals(1,one.getInt("latencyFailed"));assertEquals(1,one.getInt("serviceVerified"));assertEquals(1,one.getInt("serviceChecksPending"));
-        assertEquals(1,octo.getInt("latencyStale"));assertEquals(1,octo.getInt("serviceNotQualified"));
+        assertEquals(2,one.getInt("latencyPassed"));assertEquals(1,one.getInt("latencyFailed"));assertEquals(1,one.getInt("serviceVerified"));assertEquals(3,one.getInt("serviceChecksPending"));
+        assertEquals(1,octo.getInt("latencyStale"));assertEquals(1,octo.getInt("serviceChecksStale"));assertEquals(1,octo.getInt("serviceChecksPending"));assertEquals(0,octo.getInt("serviceNotQualified"));
         assertEquals("other",other.getString("provider"));assertFalse(summary.toString().contains("secret"));assertFalse(summary.toString().contains("name"));assertFalse(summary.toString().contains("config"));
+    }
+    @Test public void serviceBadgesNeverShowCachedPositiveOrNegativeAsFresh()throws Exception{
+        JSONObject row=new JSONObject().put("servicesAt",10).put("servicesFresh",true).put("claude","ok").put("chatgpt","challenged").put("gemini","blocked");
+        assertEquals("✓",HealthDiagnostics.serviceMark(row,"claude"));assertEquals("◐",HealthDiagnostics.serviceMark(row,"chatgpt"));assertEquals("✕",HealthDiagnostics.serviceMark(row,"gemini"));
+        row.put("servicesFresh",false);for(String service:ProductContract.services())assertEquals("stale",HealthDiagnostics.serviceMark(row,service));
+        row.put("servicesAt",0);assertEquals("pending",HealthDiagnostics.serviceMark(row,"claude"));
+        row.put("servicesAt",10).put("servicesFresh",true).put("claude","unknown");assertEquals("pending",HealthDiagnostics.serviceMark(row,"claude"));
+        row.put("claude","not-required");assertEquals("—",HealthDiagnostics.serviceMark(row,"claude"));
+    }
+    @Test public void providerServiceFailureCountRequiresExplicitFreshNegativeEvidence()throws Exception{
+        JSONArray rows=new JSONArray().put(row("onevpn",120,10,"LATENCY_OK").put("servicesAt",10).put("serviceChecksStale",true))
+            .put(row("onevpn",121,11,"LATENCY_OK").put("servicesAt",11))
+            .put(row("onevpn",122,12,"LATENCY_OK").put("servicesAt",12).put("serviceChecksPending",false).put("serviceChecksFailed",true));
+        JSONObject provider=HealthDiagnostics.providers(rows).getJSONObject(0);
+        assertEquals(2,provider.getInt("serviceChecksPending"));assertEquals(1,provider.getInt("serviceChecksStale"));assertEquals(1,provider.getInt("serviceNotQualified"));
     }
     @Test public void userMessagesComeOnlyFromTheRuntimeCodeCatalog(){
         for(var code:HealthDiagnostics.LatencyCode.values())assertNotNull(HealthDiagnostics.latencyMessage(code.name()));

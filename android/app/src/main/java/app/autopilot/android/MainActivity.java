@@ -198,7 +198,7 @@ public final class MainActivity extends Activity {
             addText(line,node.optString("provider")+" · "+node.optString("country")+" · "+(latency>0?latency+" ms":node.optString("status","Not tested")),13,MUTED);
             String checkMessage=HealthDiagnostics.latencyMessage(node.optString("latencyCode","NOT_TESTED"));
             if(!checkMessage.isEmpty()&&node.optLong("latencyAt")>0)addText(line,checkMessage,12,MUTED);
-            String checks="Claude "+mark(node.optString("claude"))+"    ChatGPT "+mark(node.optString("chatgpt"))+"    Gemini "+mark(node.optString("gemini"));
+            String checks="Claude "+HealthDiagnostics.serviceMark(node,"claude")+"    ChatGPT "+HealthDiagnostics.serviceMark(node,"chatgpt")+"    Gemini "+HealthDiagnostics.serviceMark(node,"gemini");
             addText(line,checks,12,MUTED);line.setOnClickListener(v->{if(app.engine!=null){app.engine.select(name,false);toast("Checking node before switching…");}else toast("Start the VPN first");});
             line.setOnLongClickListener(v->{if(app.engine!=null)new AlertDialog.Builder(this).setTitle("Pin this node?").setMessage("Autopilot will hold this node until you Resume Auto. It can still recover if the node stops working.").setPositiveButton("Pin",(d,w)->app.engine.select(name,true)).setNegativeButton("Cancel",null).show();return true;});
             nodeList.addView(line);View divider=new View(this);divider.setBackgroundColor(0xff20364c);nodeList.addView(divider,new LinearLayout.LayoutParams(-1,dp(1)));
@@ -241,7 +241,6 @@ public final class MainActivity extends Activity {
             default->"";
         };
     }
-    private static String mark(String result){return switch(result){case "ok"->"✓";case "challenged"->"◐";case "blocked","error"->"✕";default->"·";};}
     private static String errorMessage(String code){String core=CoreDiagnostics.messageForCode(code);if(core!=null)return core;return switch(code){
         case ""->"";case "NO_NODES"->"Sign in to a VPN provider or import a configuration.";
         case "NO_HEALTHY_NODE"->"No node passed the checks. Autopilot will keep testing.";
@@ -475,7 +474,7 @@ public final class MainActivity extends Activity {
         addText(body,"Select at least one required service. A challenge page is usable but scores below unrestricted access.",12,MUTED);
         CheckBox accountRefresh=new CheckBox(this);accountRefresh.setText("Automatically refresh account servers during connection recovery");accountRefresh.setChecked(AccountRecoveryPolicy.enabled(saved));body.addView(accountRefresh);
         Map<String,EditText> fields=new LinkedHashMap<>();
-        String[][] catalog={{"tickMs","Current-node check (seconds)","1000"},{"sweepMs","Node sweep interval (seconds)","1000"},{"verifyMs","Service-result lifetime (seconds)","1000"},{"maxLatencyMs","Maximum latency (milliseconds)","1"},{"failLimit","Consecutive failures before failover","1"},{"switchRatio","Replacement score as % of current (lower = larger improvement)","0.01"},{"minDwellMs","Minimum time before healthy upgrade (seconds)","1000"},{"checkTopK","Promising nodes to verify per sweep","1"}};
+        String[][] catalog={{"tickMs","Current-node check (seconds)","1000"},{"sweepMs","Node sweep interval (seconds)","1000"},{"verifyMs","Service-check interval (seconds; refreshes before evidence expires)","1000"},{"maxLatencyMs","Maximum latency (milliseconds)","1"},{"failLimit","Consecutive failures before failover","1"},{"switchRatio","Replacement score as % of current (lower = larger improvement)","0.01"},{"minDwellMs","Minimum time before healthy upgrade (seconds)","1000"},{"checkTopK","Promising nodes to verify per sweep","1"}};
         for(String[] item:catalog){addText(body,item[1],13,INK);EditText field=new EditText(this);field.setSingleLine(true);field.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_FLAG_DECIMAL);double factor=Double.parseDouble(item[2]),value=saved.optDouble(item[0])/factor;field.setText(value==Math.rint(value)?Long.toString((long)value):Double.toString(value));body.addView(field,full());fields.put(item[0],field);}
         ScrollView scroll=new ScrollView(this);scroll.addView(body);AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Automatic selection").setView(scroll).setPositiveButton("Save",null).setNegativeButton("Cancel",null).create();
         dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{try{

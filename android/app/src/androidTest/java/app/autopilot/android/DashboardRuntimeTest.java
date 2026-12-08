@@ -48,8 +48,7 @@ public final class DashboardRuntimeTest {
             assertTrue(app.trafficHistory.read(now).stream().anyMatch(point->Long.valueOf(2048).equals(point.down)));
             AtomicReference<String> description=new AtomicReference<>();instrumentation.runOnMainSync(()->description.set(shown.findViewById(R.id.traffic_history).getContentDescription().toString()));
             assertTrue(description.get().contains("last two minutes"));assertTrue(description.get().contains("Window peak"));assertTrue(description.get().contains("Gaps mean no measurement"));
-            instrumentation.runOnMainSync(()->{View graph=shown.findViewById(R.id.traffic_history);graph.requestRectangleOnScreen(new android.graphics.Rect(0,0,graph.getWidth(),graph.getHeight()),true);});instrumentation.waitForIdleSync();
-            instrumentation.runOnMainSync(()->assertTrue("History graph is visible in the actual Window",shown.findViewById(R.id.traffic_history).getGlobalVisibleRect(new android.graphics.Rect())));
+            showHistoryAfterDraw(instrumentation,shown);
             capture(instrumentation,shown,"dashboard-connection-history.png");
             instrumentation.runOnMainSync(()->{
                 shown.findViewById(R.id.nav_protection).performClick();String coverage=((TextView)shown.findViewById(R.id.protection_status)).getText().toString();
@@ -64,7 +63,7 @@ public final class DashboardRuntimeTest {
             activity=(MainActivity)instrumentation.startActivitySync(new Intent(context,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));instrumentation.waitForIdleSync();MainActivity restarted=activity;
             instrumentation.runOnMainSync(()->assertTrue(restarted.findViewById(R.id.view_routing).isShown()));
             assertEquals("ROUTING",display.getString("destination",""));assertNull(app.engine);assertTrue(app.providers.nodes().isEmpty());assertEquals("",app.providerBusy);
-            String receipt="ANDROID_DASHBOARD_ACCEPTED sixNativeDestinations=true historySource=NetworkTelemetryState syntheticDisplayFixture=true persistedDestination=true persistedSavedRule=true protectionScopeHonest=true screenshots=7 noProviderRequests=true noVpnStart=true";
+            String receipt="ANDROID_DASHBOARD_ACCEPTED sixNativeDestinations=true historySource=NetworkTelemetryState syntheticDisplayFixture=true persistedDestination=true persistedSavedRule=true protectionScopeHonest=true historyGraphVisible=true postScrollDraw=true screenshots=7 noProviderRequests=true noVpnStart=true";
             System.out.println(receipt);Bundle status=new Bundle();status.putString("stream",receipt+"\n");instrumentation.sendStatus(2,status);
         }finally{
             if(activity!=null){MainActivity close=activity;instrumentation.runOnMainSync(close::finish);instrumentation.waitForIdleSync();}
@@ -74,6 +73,32 @@ public final class DashboardRuntimeTest {
     }
     private static ListView findList(View view){if(view instanceof ListView)return (ListView)view;if(view instanceof ViewGroup){ViewGroup group=(ViewGroup)view;for(int i=0;i<group.getChildCount();i++){ListView found=findList(group.getChildAt(i));if(found!=null)return found;}}return null;}
     private static View choiceWindow(){for(View root:WindowInspector.getGlobalWindowViews())if(findList(root)!=null&&root.findViewById(android.R.id.button2)!=null)return root;throw new AssertionError("Saved-rule chooser missing");}
+    private static void showHistoryAfterDraw(Instrumentation instrumentation,MainActivity activity)throws Exception{
+        CountDownLatch drawn=new CountDownLatch(1);
+        instrumentation.runOnMainSync(()->{
+            View graph=activity.findViewById(R.id.traffic_history);ViewParent ancestor=graph.getParent();
+            while(ancestor!=null&&!(ancestor instanceof ScrollView))ancestor=ancestor.getParent();
+            assertTrue("Graph belongs to the actual dashboard ScrollView",ancestor instanceof ScrollView);ScrollView scroll=(ScrollView)ancestor;
+            android.graphics.Rect target=new android.graphics.Rect(0,0,graph.getWidth(),graph.getHeight());scroll.offsetDescendantRectToMyCoords(graph,target);
+            View decor=activity.getWindow().getDecorView();AtomicBoolean observed=new AtomicBoolean();
+            decor.getViewTreeObserver().addOnDrawListener(new ViewTreeObserver.OnDrawListener(){
+                @Override public void onDraw(){if(!observed.compareAndSet(false,true))return;
+                    // Remove after draw dispatch, then wait a following frame so
+                    // PixelCopy cannot read the frame from before scrollTo.
+                    decor.post(()->{if(decor.getViewTreeObserver().isAlive())decor.getViewTreeObserver().removeOnDrawListener(this);
+                        Choreographer.getInstance().postFrameCallback(frame->decor.post(drawn::countDown));});
+                }
+            });
+            scroll.scrollTo(0,target.top-scroll.getPaddingTop());scroll.invalidate();graph.invalidate();
+        });
+        assertTrue("Actual post-scroll drawing and following frame completed",drawn.await(5,TimeUnit.SECONDS));instrumentation.waitForIdleSync();
+        instrumentation.runOnMainSync(()->{
+            View graph=activity.findViewById(R.id.traffic_history);android.graphics.Rect visible=new android.graphics.Rect();assertTrue(graph.getGlobalVisibleRect(visible));
+            int tolerance=Math.round(2*graph.getResources().getDisplayMetrics().density),minimum=Math.round(170*graph.getResources().getDisplayMetrics().density);
+            assertTrue("Graph legend and series have a meaningful viewport",visible.height()>=minimum&&visible.height()>=graph.getHeight()-tolerance);
+            assertTrue("Both graph directions fit the viewport",visible.width()>=graph.getWidth()-tolerance);
+        });
+    }
     private static void capture(Instrumentation instrumentation,MainActivity activity,String name)throws Exception{
         CountDownLatch copied=new CountDownLatch(1);AtomicInteger result=new AtomicInteger(-1);AtomicReference<Bitmap> bitmap=new AtomicReference<>();
         instrumentation.runOnMainSync(()->{View decor=activity.getWindow().getDecorView();Bitmap image=Bitmap.createBitmap(decor.getWidth(),decor.getHeight(),Bitmap.Config.ARGB_8888);bitmap.set(image);PixelCopy.request(activity.getWindow(),image,value->{result.set(value);copied.countDown();},new Handler(Looper.getMainLooper()));});

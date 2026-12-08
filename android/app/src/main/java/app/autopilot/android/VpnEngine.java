@@ -78,6 +78,17 @@ public final class VpnEngine {
     private volatile List<ProfileValidation.Skipped> coreSkipped=List.of();
     private long lastSweep;
     private long lastCurrentCheck,lastVerify,nextRecovery;private int recoveryAttempt,exploreCursor;private long nextTick;
+    private final AtomicLong serviceCheckEpoch=new AtomicLong();
+    private SelectedServiceCheck selectedServiceCheck;
+    /** The selected route shares discovery's asynchronous proof lane, with one refresh in flight. */
+    static final class SelectedServiceCheck {
+        final ConnectionWatchdog.Snapshot snapshot;
+        final long epoch;
+        final List<String> required;
+        final CompletableFuture<ServiceChecks.Result> future;
+        SelectedServiceCheck(ConnectionWatchdog.Snapshot snapshot,long epoch,List<String> required,CompletableFuture<ServiceChecks.Result> future){this.snapshot=snapshot;this.epoch=epoch;this.required=List.copyOf(required);this.future=future;}
+        boolean matches(ConnectionWatchdog.Snapshot target,long epoch,List<String> required){return this.epoch==epoch&&snapshot.equals(target)&&this.required.equals(required);}
+    }
     private File home;
     public VpnEngine(AutopilotVpnService service,AutopilotApp app){this.service=service;this.app=app;
         this.telemetry=new AndroidNetworkTelemetry(app.getSharedPreferences("network-telemetry",android.content.Context.MODE_PRIVATE),app::publishNetworkTelemetry);
@@ -112,6 +123,7 @@ public final class VpnEngine {
             public CompletionStage<ServiceChecks.Result> services(Node node){
                 Integer port=ports.get(node.id);List<String> required=required();
                 if(port==null)return failedFuture(new IOException("NODE_UNAVAILABLE"));
+                if(current!=null&&current.id.equals(node.id))return selectedServicesAsync(node,port,required);
                 return background(discoveryProofWorker,()->discoveryServices.check(port,required));
             }
             public boolean recordNative(Node node,HealthDiagnostics.Latency sample){if(record(node)==null)return false;recordLatency(node,sample);if(current!=null&&current.id.equals(node.id))lastCurrentCheck=now();return sample.millis>0&&sample.millis<settingLong("maxLatencyMs");}
@@ -127,7 +139,7 @@ public final class VpnEngine {
                 if((result.failedMask&6)!=0||result.latencyMillis<=0)return false;
                 h.transportVerified(now(),result.latencyMillis);return true;
             }
-            public boolean recordServices(Node node,ServiceChecks.Result result){SelectionPolicy.Health h=record(node);if(h==null)return false;h.claude=result.claude;h.chatgpt=result.chatgpt;h.gemini=result.gemini;h.servicesAt=now();if(current!=null&&current.id.equals(node.id))lastVerify=h.servicesAt;return h.eligibleForProof(now());}
+            public boolean recordServices(Node node,ServiceChecks.Result result){SelectionPolicy.Health h=record(node);if(h==null)return false;recordServicesResult(h,result);return h.eligibleForProof(now());}
             public boolean canProve(Node node){SelectionPolicy.Health h=record(node);return h!=null&&!SelectionPolicy.excludedCountry(h.country)&&now()>=h.appFailureUntil&&h.connectionFresh(now());}
             public Comparator<Node> order(){return Comparator.comparingInt((Node n)->SelectionPolicy.tier(n.country,app.preferred())).thenComparingDouble(n->record(n).connectionScore(now())).thenComparing(n->n.name);}
             public boolean needsRoute(){return !paused()&&(current==null||!currentUsable());}
@@ -201,7 +213,7 @@ public final class VpnEngine {
         action("setFileEnabled",false,5000);action("setLogcatLevel","error",5000);action("startLog",null,5000);
         verifySelector("REJECT");
         establish(false);startedOnce=true;profileUsable=true;
-        worker.scheduleWithFixedDelay(()->guard(()->{if(now()>=nextTick){try{tick();}finally{nextTick=now()+settingLong("tickMs");}}}),1000,1000,TimeUnit.MILLISECONDS);
+        worker.scheduleWithFixedDelay(()->guard(()->{refreshSelectedServices();if(now()>=nextTick){try{tick();}finally{nextTick=now()+settingLong("tickMs");}}}),1000,1000,TimeUnit.MILLISECONDS);
         if(nodes.isEmpty()){busy=false;stage="";noNodes();publish();}
         else sweep(false);
     });}
@@ -355,7 +367,7 @@ public final class VpnEngine {
         finally{synchronized(operationLock){activeThread=null;preempted=false;Thread.interrupted();}}
     }
     private void preemptSweep(){discovery.invalidate();cancelDiscoveryNetwork();synchronized(operationLock){if(inSweep&&activeThread!=null){preempted=true;activeThread.interrupt();}}}
-    private void cancelDiscoveryNetwork(){discoveryReachability.cancel();for(ReachabilityChecks lane:discoveryFallback)lane.cancel();discoveryServices.cancelActive();}
+    private void cancelDiscoveryNetwork(){serviceCheckEpoch.incrementAndGet();discoveryReachability.cancel();for(ReachabilityChecks lane:discoveryFallback)lane.cancel();discoveryServices.cancelActive();}
     private void failure(String code){
         updateRoute=NO_UPDATE_ROUTE;
         boolean guarded=startedOnce&&service.hasTunnel();
@@ -380,7 +392,6 @@ public final class VpnEngine {
         // HTTPS watchdog proof, not an expired/failed Google RTT alone, decides
         // whether a previously verified route has actually failed.
         if(current!=null)discovery.priority(current);
-        if(current!=null&&now()-lastVerify>=settingLong("verifyMs")){lastVerify=now();probeServices(current);if(!record(current).qualified(now())){queueSweep(false);warnRetainedServicePath();}}
         if(current==null&&!paused()&&now()>=nextRecovery)queueSweep(false);
         if(now()-lastSweep>=settingLong("sweepMs"))queueSweep(false);
         updateAccountRecovery(false);publish();
@@ -489,13 +500,24 @@ public final class VpnEngine {
         });}catch(Throwable failure){if(settled.compareAndSet(false,true)){deadline.cancel(false);nativeDelayPermits.release();result.completeExceptionally(failure);}}
         return result;
     }
-    private String connectedDetail(){return (watchdogCode==ConnectionWatchdog.Code.SERVICE_PATH_SUSPECT?"One application path needs attention":"Node connection checks passed")+" · "+(paused()?"Paused":pinned.isEmpty()?"Auto":"Pinned");}
+    private String connectedDetail(){
+        SelectionPolicy.Health active=current==null?null:record(current);long time=now();
+        String checks=watchdogCode==ConnectionWatchdog.Code.SERVICE_PATH_SUSPECT||active!=null&&active.serviceChecksFailed(time)?"One application path needs attention":active!=null&&active.serviceChecksPending(time)?active.serviceChecksStale(time)?"Service checks expired; refreshing access":"Required service verification pending":"Node connection checks passed";
+        return checks+" · "+(paused()?"Paused":pinned.isEmpty()?"Auto":"Pinned");
+    }
     private boolean currentUsable(){return current!=null&&(record(current).qualified(now())||record(current).retainSelectedTransport(now()));}
-    private void warnRetainedServicePath(){if(current!=null&&!record(current).qualified(now())&&record(current).retainSelectedTransport(now())){watchdogCode=ConnectionWatchdog.Code.SERVICE_PATH_SUSPECT;phase="connected";error="SERVICE_PATH_DEGRADED";detail="Internet route remains active; one application service is unavailable. Checking alternatives.";}}
+    static boolean retainedServiceFailure(SelectionPolicy.Health active,long time){return active!=null&&active.retainSelectedTransport(time)&&active.serviceChecksFailed(time);}
+    static boolean serviceRecoveryIssue(SelectionPolicy.Health active,ConnectionWatchdog.Code code,long time){return code==ConnectionWatchdog.Code.SERVICE_PATH_SUSPECT||active!=null&&active.serviceChecksFailed(time);}
+    private void warnRetainedServicePath(){
+        if(current==null)return;SelectionPolicy.Health active=record(current);long time=now();
+        if(retainedServiceFailure(active,time)){phase="connected";error="SERVICE_PATH_DEGRADED";detail="Internet route remains active; one application service is unavailable. Checking alternatives.";}
+        else if("SERVICE_PATH_DEGRADED".equals(error)){error="";detail=connectedDetail();}
+        else if(active.serviceChecksPending(time)&&active.retainSelectedTransport(time)&&error.isEmpty())detail=connectedDetail();
+    }
     private void updateAccountRecovery(boolean alternativesChecked){
         if(!accountRecoveryAllowed()){accountRecoveryTrigger.observe(paused()?"paused":"stopped",now());accountRecoveryAlternativesChecked=false;return;}
-        boolean serviceIssue=watchdogCode==ConnectionWatchdog.Code.SERVICE_PATH_SUSPECT||"SERVICE_PATH_DEGRADED".equals(error);
-        if(current!=null&&record(current).qualified(now())&&!serviceIssue){accountRecoveryTrigger.observe("healthy",now());accountRecoveryAlternativesChecked=false;return;}
+        boolean serviceIssue=serviceRecoveryIssue(current==null?null:record(current),watchdogCode,now());
+        if(current!=null&&!serviceIssue){accountRecoveryTrigger.observe("healthy",now());accountRecoveryAlternativesChecked=false;return;}
         accountRecoveryAlternativesChecked|=alternativesChecked;
         if(!accountRecoveryAlternativesChecked)return;
         if(current==null)requestAccountCatalogRecovery("no-verified-replacement");
@@ -562,13 +584,34 @@ public final class VpnEngine {
     private void recoverBounded()throws Exception{if(paused())return;decide(true);if(current==null)scheduleRecovery();}
     private void progress(String step,String message){stage=step;detail=message;publish();}
     private void finishChecks(){busy=false;stage="";if(current!=null&&phase.equals("connected")&&error.isEmpty())detail=connectedDetail();}
+    private void refreshSelectedServices(){
+        if(!tunReady||!profileUsable||current==null||selectedServiceCheck!=null)return;
+        SelectionPolicy.Health active=record(current);long time=now();
+        // Retry cancelled/failed refreshes at the watchdog cadence, without a timer hot loop.
+        if(active==null||!active.serviceVerificationDue(time,settingLong("verifyMs"))||lastVerify>active.servicesAt&&time>=lastVerify&&time-lastVerify<ConnectionWatchdog.INTERVAL)return;
+        Integer port=ports.get(current.id);if(port!=null)selectedServicesAsync(current,port,required());
+    }
+    private CompletionStage<ServiceChecks.Result> selectedServicesAsync(Node node,int port,List<String> required){
+        ConnectionWatchdog.Snapshot target=new ConnectionWatchdog.Snapshot(profileGeneration,node.id,selectionEpoch,port);
+        if(selectedServiceCheck!=null)return selectedServiceCheck.matches(target,serviceCheckEpoch.get(),required)?selectedServiceCheck.future:failedFuture(new IOException("SERVICE_CHECK_SUPERSEDED"));
+        lastVerify=now();
+        SelectedServiceCheck work=new SelectedServiceCheck(target,serviceCheckEpoch.get(),required,background(discoveryProofWorker,()->discoveryServices.check(port,required)));selectedServiceCheck=work;
+        work.future.whenComplete((result,failure)->submit(()->{
+            if(selectedServiceCheck!=work)return;selectedServiceCheck=null;
+            if(!work.matches(monitorTarget,serviceCheckEpoch.get(),required())||current==null||!current.id.equals(node.id))return;
+            if(failure==null&&result!=null){recordServicesResult(record(current),result);if(!record(current).qualified(now()))queueSweep(false);}
+            warnRetainedServicePath();updateAccountRecovery(false);publish();
+        }));
+        return work.future;
+    }
+    private static void recordServicesResult(SelectionPolicy.Health health,ServiceChecks.Result result){health.claude=result.claude;health.chatgpt=result.chatgpt;health.gemini=result.gemini;health.servicesAt=now();}
     private void probeServices(Node n)throws InterruptedException{
         Integer port=ports.get(n.id);if(port==null)return;
         String previousStage=stage,previousDetail=detail;
         progress("services","Checking service access: "+n.name);
         try{
             ServiceChecks.Result r=checks.check(port,required());SelectionPolicy.Health h=record(n);
-            h.claude=r.claude;h.chatgpt=r.chatgpt;h.gemini=r.gemini;h.servicesAt=now();if(current!=null&&current.id.equals(n.id))lastVerify=h.servicesAt;
+            recordServicesResult(h,r);if(current!=null&&current.id.equals(n.id))lastVerify=h.servicesAt;
         }finally{
             stage=previousStage;detail=previousDetail;
             if(!busy&&current!=null&&phase.equals("connected")&&error.isEmpty())detail=connectedDetail();
@@ -694,6 +737,16 @@ public final class VpnEngine {
     private Node findById(String id){for(Node n:nodes)if(n.id.equals(id))return n;return null;}
     private Node findByName(String name){for(Node n:nodes)if(n.name.equals(name))return n;return null;}
     private static long now(){return System.currentTimeMillis();}
+    static JSONObject healthRow(SelectionPolicy.Health h,String provider,boolean selected,HealthDiagnostics.Latency diagnostic,long time)throws JSONException{
+        JSONObject row=new JSONObject().put("name",h.name).put("country",h.country).put("provider",provider).put("latency",h.displayLatency(time)).put("latencySource",h.displayLatency(time)<=0?JSONObject.NULL:h.latencyFresh(time)?"google-probe":"application-https")
+            .put("nativeLatency",h.latency).put("applicationLatency",h.applicationLatency).put("applicationCheckedAt",h.transportAt)
+            .put("score",Double.isFinite(h.score(time))?h.score(time):-1).put("claude",h.claude).put("chatgpt",h.chatgpt).put("gemini",h.gemini).put("requiredServices",new JSONArray(h.requiredServices()))
+            .put("latencyAt",h.latencyAt).put("servicesAt",h.servicesAt).put("latencyFresh",h.latencyFresh(time)).put("qualified",h.qualified(time))
+            .put("servicesFresh",h.servicesFresh(time)).put("serviceChecksVerified",h.serviceChecksVerified(time)).put("serviceChecksPending",h.serviceChecksPending(time)).put("serviceChecksStale",h.serviceChecksStale(time)).put("serviceChecksFailed",h.serviceChecksFailed(time))
+            .put("latencyCode",diagnostic==null?HealthDiagnostics.LatencyCode.NOT_TESTED.name():diagnostic.code.name())
+            .put("status",selected?"Active":h.latencyAt==0?"Not tested":h.qualified(time)?"Ready":h.latency<=0?"Unavailable":!h.latencyFresh(time)?"Check expired":h.serviceChecksStale(time)?"Service check expired":h.serviceChecksFailed(time)?"Service check failed":"Service checks pending");
+        if(diagnostic!=null&&diagnostic.nativeCode!=null)row.put("latencyNativeCode",diagnostic.nativeCode);return row;
+    }
     private void publish(){
         long settingsRevision=app.inspectionSettingsRevision();JSONObject inspectionSettings=app.settings();
         if((settingsRevision&1)==0&&settingsRevision==app.inspectionSettingsRevision()&&running.get()&&!stopping.get()&&nativeReady&&profileUsable&&tunReady&&routeInspectorPort>0&&installedSavedRules.equals(AndroidRouteInspector.savedRules(inspectionSettings)))
@@ -715,15 +768,7 @@ public final class VpnEngine {
         try{
             JSONArray rows=new JSONArray();ArrayList<SelectionPolicy.Health> ordered=new ArrayList<>(health.values());ordered.sort(SelectionPolicy.order(app.preferred(),now()));
             for(SelectionPolicy.Health h:ordered){Node n=findById(h.id);if(n==null)continue;
-                HealthDiagnostics.Latency diagnostic=latencyDiagnostics.get(h.id);
-                JSONObject row=new JSONObject().put("name",h.name).put("country",h.country).put("provider",n.provider).put("latency",h.displayLatency(time)).put("latencySource",h.displayLatency(time)<=0?JSONObject.NULL:h.latencyFresh(time)?"google-probe":"application-https")
-                    .put("nativeLatency",h.latency).put("applicationLatency",h.applicationLatency).put("applicationCheckedAt",h.transportAt)
-                    .put("score",Double.isFinite(h.score(time))?h.score(time):-1).put("claude",h.claude).put("chatgpt",h.chatgpt).put("gemini",h.gemini)
-                    .put("latencyAt",h.latencyAt).put("servicesAt",h.servicesAt).put("latencyFresh",h.latencyFresh(now())).put("qualified",h.qualified(now()))
-                    .put("latencyCode",diagnostic==null?HealthDiagnostics.LatencyCode.NOT_TESTED.name():diagnostic.code.name())
-                    .put("status",current!=null&&current.id.equals(h.id)?"Active":h.latencyAt==0?"Not tested":h.qualified(now())?"Ready":h.latency<=0?"Unavailable":!h.latencyFresh(now())?"Check expired":h.servicesAt==0?"Needs checks":now()<h.servicesAt||now()-h.servicesAt>SelectionPolicy.SERVICE_TTL?"Service check expired":"Service check failed");
-                if(diagnostic!=null&&diagnostic.nativeCode!=null)row.put("latencyNativeCode",diagnostic.nativeCode);
-                rows.put(row);}
+                rows.put(healthRow(h,n.provider,current!=null&&current.id.equals(h.id),latencyDiagnostics.get(h.id),time));}
             JSONArray skipped=new JSONArray();for(ProfileValidation.Skipped entry:coreSkipped)skipped.put(entry.json());
             JSONObject snapshot=new JSONObject().put("phase",phase).put("current",current==null?"":current.name).put("pinned",!pinned.isEmpty())
                 .put("auto",pinned.isEmpty()&&!paused()).put("paused",paused()).put("busy",busy).put("error",error).put("detail",detail).put("stage",stage).put("lastSwitch",lastSwitch).put("nodes",rows).put("tun",tunReady);
