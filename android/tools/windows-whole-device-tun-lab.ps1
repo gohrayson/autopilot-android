@@ -496,6 +496,7 @@ public sealed class WholeDeviceFixture : IDisposable {
     readonly TcpListener echo, socks, doh;
     readonly UdpClient echoUdp;
     readonly X509Certificate2 certificate;
+    string ownedProbeDomain;
     public int EchoPort { get { return ((IPEndPoint)echo.LocalEndpoint).Port; } }
     public int SocksPort { get { return ((IPEndPoint)socks.LocalEndpoint).Port; } }
     public int DohPort { get { return ((IPEndPoint)doh.LocalEndpoint).Port; } }
@@ -510,6 +511,20 @@ public sealed class WholeDeviceFixture : IDisposable {
         doh = new TcpListener(IPAddress.Loopback, 0); doh.Start();
         echoUdp = new UdpClient(new IPEndPoint(IPAddress.Loopback, EchoPort)); sockets.Add(echoUdp);
         tasks.Add(Accept(echo, Echo)); tasks.Add(Accept(socks, Socks)); tasks.Add(Accept(doh, Doh)); tasks.Add(EchoDatagrams());
+    }
+    static string ExpectedOwnedProbeDomain(string marker) {
+        var match = System.Text.RegularExpressions.Regex.Match(marker ?? "", "^AUTOPILOT_(?:SERVICE|WHOLE_TUN)_([a-f0-9]{32})$");
+        return match.Success ? "probe-" + match.Groups[1].Value + ".whole-device.autopilot.test" : null;
+    }
+    public void ConfigureOwnedProbeDomain(string exactHost) {
+        string expected = ExpectedOwnedProbeDomain(Marker);
+        if (expected == null || !String.Equals(exactHost, expected, StringComparison.Ordinal)) throw new IOException("OWNED_PROBE_DOMAIN_BINDING");
+        if (Interlocked.CompareExchange(ref ownedProbeDomain, exactHost, null) != null) throw new IOException("OWNED_PROBE_DOMAIN_ALREADY_CONFIGURED");
+    }
+    public static bool IsOwnedProbeDomainTarget(string marker, string configuredHost, string targetHost, int targetPort, int echoPort, bool ownedTrustedDohObserved) {
+        if (!ownedTrustedDohObserved || echoPort < 1 || echoPort > 65535 || targetPort != echoPort || String.IsNullOrEmpty(configuredHost)) return false;
+        string expected = ExpectedOwnedProbeDomain(marker);
+        return expected != null && String.Equals(configuredHost, expected, StringComparison.Ordinal) && String.Equals(targetHost, expected, StringComparison.Ordinal);
     }
     static byte[] Read(Stream stream, int count) {
         if (count < 0 || count > 65536) throw new IOException("READ_BOUND");
@@ -561,7 +576,14 @@ public sealed class WholeDeviceFixture : IDisposable {
         byte[] port = Read(stream, 2); return new Destination { Address = address, Port = (port[0] << 8) | port[1] };
     }
     static byte[] Reply(int port) { return new byte[] { 5, 0, 0, 1, 127, 0, 0, 1, (byte)(port >> 8), (byte)port }; }
-    bool MarkerTarget(Destination target) { return target.Port == EchoPort && (target.Address == "203.0.113.7" || target.Address == "2001:db8::7"); }
+    bool MarkerTarget(Destination target) {
+        if (target.Port != EchoPort) return false;
+        if (target.Address == "203.0.113.7" || target.Address == "2001:db8::7") return true;
+        string domain = Volatile.Read(ref ownedProbeDomain);
+        if (domain == null) return false;
+        bool trustedDoh = DnsHits.Contains(domain + "|1|trusted-tls") || DnsHits.Contains(domain + "|28|trusted-tls");
+        return IsOwnedProbeDomainTarget(Marker, domain, target.Address, target.Port, EchoPort, trustedDoh);
+    }
     void Socks(TcpClient client) {
         if (!IPAddress.IsLoopback(((IPEndPoint)client.Client.RemoteEndPoint).Address)) throw new IOException("NONLOOPBACK_SOCKS");
         Stream stream = client.GetStream(); byte[] hello = Read(stream, 2);
