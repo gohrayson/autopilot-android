@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "rpc": {
+    "protocolVersion": 1,
+    "serviceVersion": "1.0.0",
+    "actions": ["status", "start", "update", "stop", "inspect"],
+    "clientActions": ["identity", "query", "request", "prepare", "backend", "underlay"],
+    "phases": ["stopped", "starting", "running", "paused", "error", "cleanup-pending"],
+    "maxRequestBytes": 524288,
+    "maxResponseBytes": 16384
+  },
+  "captureModes": ["tun", "proxy"],
+  "policyFields": [
+    "globalMode",
+    "splitMode",
+    "bypassApps",
+    "onlyApps",
+    "directDomains",
+    "proxyDomains"
+  ],
+  "productBindings": {
+    "splitModes": ["settings", "splitMode", "enum"],
+    "maxApps": ["settings", "bypassApps", "maxItems"],
+    "maxDomains": ["settings", "directDomains", "maxItems"],
+    "forceDomains": ["policy", "forceDomains"]
+  }
+}

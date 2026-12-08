@@ -1,0 +1,52 @@
+# Canonical source. Root reviews/exports this workflow and compiler sources;
+# it must never run on a workstation or a self-hosted runner.
+name: Disposable Windows whole-device TUN lab
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: windows-whole-device-tun-lab-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  whole-device-capture:
+    if: github.repository == 'gohrayson/autopilot-android' && github.event_name == 'workflow_dispatch' && github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Checkout reviewed fixture, closed compiler and pinned native metadata
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /android/tools/windows-whole-device-tun-lab.ps1
+            /android/native/artifact-manifest.json
+            /android/native/mihomo-patch.json
+            /android/native/source-provenance.json
+            /android/app/src/main/assets/product-contract.json
+            /src/main/tun/tun-profile.cs
+            /src/main/tun/broker-primitives.cs
+            /src/shared/windows-tun-contract.json
+      - name: Verify pinned native input and exercise whole-device capture
+        id: lab
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./android/tools/windows-whole-device-tun-lab.ps1 -DisposableRunner
+      - name: Retain scoped evidence after success or failed acceptance
+        if: always() && steps.lab.outputs.results_path != ''
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: windows-whole-device-tun-lab-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.lab.outputs.results_path }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 6
