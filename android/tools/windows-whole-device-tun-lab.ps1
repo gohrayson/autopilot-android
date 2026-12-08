@@ -1729,27 +1729,61 @@ function Probe-SystemDns([string]$Phase) {
     return [ordered]@{api='DnsQuery_W';recordType='TXT';serverOverrideSupplied=$false;cacheBypassed=$true;exactMarker=$true;trustedTlsDohFixtureObserved=$true;dnsServer='fixed-1.1.1.1-through-ordinary-backend';name=$name}
 }
 function Probe-BackendLoopExemption([int]$CapturePort,[string]$CaptureSecret,[string]$Label) {
+    if((Read-CaptureGate $CapturePort $CaptureSecret) -cne 'AP-BACKEND-SOCKET'){throw 'Loop rule probe requires the verified active capture gate.'}
+    # This dedicated backend intentionally has no physical-interface binding:
+    # it exercises the process rule, not production underlay selection.
     $backend=New-Backend "loop-$Label" ([WholeDeviceFixture]::FreeTcpPort()) '203.0.113.8'
     $attempt=$null
     try{
+        $identity=Prove-BackendIdentity $backend
         $started=[DateTimeOffset]::UtcNow
+        $evidence=[ordered]@{status='PENDING-native-completion-log';processPathVerified=$false;backendPid=$backend.Child.Process.Id;backendIdentity=$identity;sourceIP=$null;sourcePort=$null;destination='203.0.113.8';destinationPort=$fixture.SocksPort;pendingOwnerPid=$null;pendingTcpState=$null;pendingTupleObservedAt=$null;attemptStarted=$started.ToString('o');attemptEnded=$null;nativeRule=$null;chains=@();exactCompletionWarningObserved=$false;fixtureBackendUnderlayBinding=$false;productionBindingChanged=$false;directDialCompleted=$false;realProviderConnectivity=$false;scope='real rule matched DIRECT; physical end-to-end provider unverified'}
         $attempt=[WholeDeviceFixture]::BeginSocksAttempt($backend.Port,'203.0.113.7',$fixture.EchoPort)
-        $evidence=$null
-        Wait-Gate "$Label real backend ProcessPath DIRECT rule" {
-            $connections=(Invoke-NativeApi $CapturePort $CaptureSecret GET '/connections' | ConvertFrom-Json).connections
-            $local=@(Get-NetTCPConnection -OwningProcess $backend.Child.Process.Id -RemoteAddress '203.0.113.8' -RemotePort $fixture.SocksPort -ErrorAction SilentlyContinue)
-            $matches=@($connections | Where-Object {
-                $flow=$_; $sourcePort=[int]$flow.metadata.sourcePort
-                $flow.metadata.destinationIP -ceq '203.0.113.8' -and [int]$flow.metadata.destinationPort -eq $fixture.SocksPort -and
-                [string]::Equals([string]$flow.metadata.processPath,$script:backendExe,[StringComparison]::OrdinalIgnoreCase) -and
-                $flow.rule -ceq 'ProcessPath' -and @($flow.chains).Count -eq 1 -and $flow.chains[0] -ceq 'DIRECT' -and
-                [DateTimeOffset]$flow.start -ge $started -and @($local | Where-Object {$_.LocalPort -eq $sourcePort}).Count -eq 1
-            })
-            if($matches.Count -eq 1){$script:loopEvidence=[ordered]@{processPathVerified=$true;backendPid=$backend.Child.Process.Id;sourcePort=[int]$matches[0].metadata.sourcePort;destination='203.0.113.8';destinationPort=$fixture.SocksPort;nativeRule=$matches[0].rule;chains=@($matches[0].chains);attemptStarted=$started.ToString('o');realProviderConnectivity=$false};return $true}
+        Wait-Gate "$Label owned pending backend TCP tuple" {
+            if($backend.Child.Process.HasExited){throw 'Loop rule backend exited before pending socket ownership proof.'}
+            $local=@(Get-NetTCPConnection -OwningProcess $backend.Child.Process.Id -RemoteAddress '203.0.113.8' -RemotePort $fixture.SocksPort -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -eq $backend.Child.Process.Id -and $_.RemoteAddress -ceq '203.0.113.8' -and $_.RemotePort -eq $fixture.SocksPort -and $_.State -in @('SynSent','Established') -and $_.LocalPort -ge 1024 -and $_.LocalPort -le 65535 -and $_.LocalAddress -cne '0.0.0.0' })
+            if($local.Count -eq 1){$evidence.sourceIP=[string]$local[0].LocalAddress;$evidence.sourcePort=[int]$local[0].LocalPort;$evidence.pendingOwnerPid=[int]$local[0].OwningProcess;$evidence.pendingTcpState=[string]$local[0].State;$evidence.pendingTupleObservedAt=[DateTimeOffset]::UtcNow.ToString('o');return $true}
             return $false
         } 8
-        return $script:loopEvidence
+        # Failed dials are never registered in /connections: the pinned native
+        # constructs TCPTracker only after a successful outbound dial. Allow
+        # its bounded failure to finish, then verify its positive rule warning
+        # from the owned capture stdout after that capture has stopped.
+        $attempt.ReceiveTimeout=8000;$reply=[byte[]]::new(2)
+        try{$evidence['attemptReplyBytes']=$attempt.GetStream().Read($reply,0,$reply.Length);$evidence['attemptReadOutcome']='returned'}
+        catch [IO.IOException] {$evidence['attemptReplyBytes']=0;$evidence['attemptReadOutcome']='bounded-io-failure'}
+        $evidence.attemptEnded=[DateTimeOffset]::UtcNow.ToString('o')
+        return $evidence
     }finally{if($null -ne $attempt){$attempt.Dispose()};Stop-PinnedChild $backend.Child}
+}
+function Complete-BackendLoopExemption($Evidence,$CaptureChild) {
+    if($null -eq $Evidence -or $Evidence.status -cne 'PENDING-native-completion-log' -or
+        $Evidence.backendPid -le 0 -or $Evidence.pendingOwnerPid -ne $Evidence.backendPid -or $Evidence.backendIdentity.pid -ne $Evidence.backendPid -or
+        $null -eq $Evidence.sourceIP -or $Evidence.sourcePort -lt 1024 -or $Evidence.sourcePort -gt 65535 -or
+        $Evidence.destination -cne '203.0.113.8' -or $Evidence.destinationPort -ne $fixture.SocksPort -or
+        $CaptureChild.Phase -cne 'capture-stop' -or -not $CaptureChild.Process.HasExited -or -not $CaptureChild.Logged -or
+        -not $CaptureChild.Diagnostic.stdout.drained -or $CaptureChild.Diagnostic.stdout.truncated){throw 'Loop rule completion requires an owned pending tuple and cleanly captured stopped stdout.'}
+    $stdoutPath=Assert-LabPath (Join-Path $results "$($CaptureChild.Phase)-stdout.log")
+    $stdoutItem=Get-Item -LiteralPath $stdoutPath
+    if($stdoutItem.PSIsContainer -or $stdoutItem.Length -gt 262144){throw 'Loop rule stdout is not a bounded regular owned file.'}
+    $start=[DateTimeOffset]::Parse($Evidence.attemptStarted,[Globalization.CultureInfo]::InvariantCulture)
+    $end=[DateTimeOffset]::Parse($Evidence.attemptEnded,[Globalization.CultureInfo]::InvariantCulture)
+    $observed=[DateTimeOffset]::Parse($Evidence.pendingTupleObservedAt,[Globalization.CultureInfo]::InvariantCulture)
+    if($observed -lt $start -or $observed -gt $end -or $end -lt $start){throw 'Loop rule tuple observation escaped its current attempt.'}
+    $prefix='[TCP] dial DIRECT (match ProcessPath/{0}) {1}:{2}(backend.exe) --> {3}:{4} error:'
+    $expected=$prefix -f $script:backendExe,$Evidence.sourceIP,$Evidence.sourcePort,$Evidence.destination,$Evidence.destinationPort
+    $expectedRedacted=$prefix -f $script:backendExe.Replace($lab,'<owned-lab>'),$Evidence.sourceIP,$Evidence.sourcePort,$Evidence.destination,$Evidence.destinationPort
+    $warningTimes=@()
+    foreach($line in [IO.File]::ReadAllLines($stdoutPath)){
+        $lineMatch=[regex]::Match($line,'^time="(?<time>[^"]{1,64})" level=warning msg=(?<message>".*")$')
+        if(-not $lineMatch.Success){continue}
+        try{$message=$lineMatch.Groups['message'].Value|ConvertFrom-Json -Depth 3;$at=[DateTimeOffset]::Parse($lineMatch.Groups['time'].Value,[Globalization.CultureInfo]::InvariantCulture)}catch{continue}
+        if($message -is [string] -and $at -ge $start -and $at -le $end -and
+            ($message.StartsWith($expected,[StringComparison]::OrdinalIgnoreCase) -or $message.StartsWith($expectedRedacted,[StringComparison]::OrdinalIgnoreCase))){$warningTimes+=$at.ToString('o')}
+    }
+    if($warningTimes.Count -ne 1){throw 'Exact current backend TCP tuple and ProcessPath DIRECT completion warning were not both proven.'}
+    $Evidence.status='PASS';$Evidence.processPathVerified=$true;$Evidence.nativeRule='ProcessPath';$Evidence.chains=@('DIRECT');$Evidence.exactCompletionWarningObserved=$true;$Evidence['completionWarningAt']=$warningTimes[0]
+    return $Evidence
 }
 
 try {
@@ -1884,6 +1918,7 @@ public static class FixtureProfileMain {
             Assert-CaptureAbsent $observed.Adapter $phase
             if($capture.Process.HasExited){throw 'Stop did not remove routes/adapter while capture process remained alive.'}
             Stop-PinnedChild $capture
+            $stage.loopPrevention=Complete-BackendLoopExemption $stage.loopPrevention $capture
         }elseif($phase -ceq 'capture-crash'){
             Stop-PinnedChild $capture
             Assert-CaptureAbsent $observed.Adapter $phase

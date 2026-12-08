@@ -33,7 +33,7 @@ $sid=$user.User.Value;$sidHash=(Get-TextSha $sid).Substring(0,16);$serviceName='
 $protectedRoot=Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) ('Autopilot/TunService/'+$sidHash)
 foreach($path in @($appRoot,$dataRoot,$protectedRoot)){if(Test-Path -LiteralPath $path){throw 'Disposable runner already contains Autopilot paths; refusing to alter them.'}}
 if(Get-Service -Name $serviceName -ErrorAction SilentlyContinue){throw 'Disposable runner already contains target service.'}
-$receipt=[ordered]@{schemaVersion=1;status='FAILED';scope='real closed production service on disposable hosted Windows';realProviderCoverage=$false;physicalUnderlayBindingCoverage=$false;runId=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;commit=$env:GITHUB_SHA;failedStage=$null;cases=@();cleanup=@();driverObservations=@();backendDiagnostics=@();setupReceipt=$null;ownedDesktopProof=$null;ownedDesktopCleanup=$null;errors=@()}
+$receipt=[ordered]@{schemaVersion=1;status='FAILED';scope='real closed production service on disposable hosted Windows';realProviderCoverage=$false;physicalUnderlayBindingCoverage=$false;runId=$env:GITHUB_RUN_ID;attempt=$env:GITHUB_RUN_ATTEMPT;commit=$env:GITHUB_SHA;failedStage=$null;cases=@();cleanup=@();driverObservations=@();backendDiagnostics=@();setupReceipt=$null;serviceFailureDiagnostic=$null;ownedDesktopProof=$null;ownedDesktopCleanup=$null;errors=@()}
 $parent=$null;$fixture=$null;$stream=$null;$leafCertificate=$null;$rootCertificate=$null;$rootKey=$null;$leafKey=$null;$ownedLeafKey=$null;$leafPublic=$null;$ownedRootThumbprint=$null;$ownedRootCleanupEligible=$false;$baseline=$null;$identity=$null;$failure=$null;$setupProcess=$null;$retainedDomainAddress=$null
 $script:acceptanceStage='initialization';$script:backendTags=[Collections.Generic.List[string]]::new();$script:ordinaryChildren=@{};$script:backendTrackingAcknowledged=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 
@@ -88,6 +88,36 @@ function Select-TlsDiagnosticEvidence($Rows){
       if($frame.ContainsKey('socketErrorCode')){Need ($frame.socketErrorCode -is [string] -and $frame.socketErrorCode -cmatch '^[A-Za-z][A-Za-z0-9]{0,63}$') 'TLS socket code invalid.';$item.socketErrorCode=$frame.socketErrorCode};$copy+=$item
     };$safe+=[ordered]@{role=$row.role;stage=$row.stage;success=$false;hasPrivateKey=$row.hasPrivateKey;frames=$copy;messagesIncluded=$false}
   };return ,$safe
+}
+function Select-ServiceFailureEvidence($Value){
+  # The protected service emits only fixed stages and message-free numeric/type
+  # metadata. Rebuild the exact whitelist; never upload its private runtime file.
+  $allowed=@('schemaVersion','stage','code','recordedAtMs','exceptionChain','innerDepthLimitReached','messagesIncluded','captureExitCode')
+  Need (@($Value.PSObject.Properties.Name|Where-Object {$_ -notin $allowed}).Count -eq 0) 'Service diagnostic fields invalid.'
+  Need (($Value.schemaVersion -is [int] -or $Value.schemaVersion -is [long]) -and $Value.schemaVersion -eq 1 -and $Value.stage -is [string] -and $Value.stage -cmatch '^capture-[a-z][a-z0-9-]{0,63}$' -and $Value.code -is [string] -and $Value.code -cmatch '^[A-Z][A-Z0-9_]{1,70}$' -and ($Value.recordedAtMs -is [int] -or $Value.recordedAtMs -is [long]) -and $Value.recordedAtMs -ge 1 -and $Value.recordedAtMs -le 9007199254740991L -and $Value.innerDepthLimitReached -is [bool] -and $Value.messagesIncluded -is [bool] -and -not $Value.messagesIncluded) 'Service diagnostic metadata invalid.'
+  $frames=@($Value.exceptionChain);Need ($frames.Count -ge 1 -and $frames.Count -le 6) 'Service diagnostic depth invalid.';$safeFrames=@();$lastCode='TUN_SERVICE_OPERATION_FAILED'
+  for($index=0;$index -lt $frames.Count;$index++){
+    $frame=$frames[$index];$allowed=@('depth','type','hResult','hResultHex','code','nativeErrorCode','socketErrorCode','webStatus','httpStatusCode')
+    Need (@($frame.PSObject.Properties.Name|Where-Object {$_ -notin $allowed}).Count -eq 0 -and ($frame.depth -is [int] -or $frame.depth -is [long]) -and $frame.depth -eq $index -and $frame.type -is [string] -and $frame.type -cmatch '^[A-Za-z][A-Za-z0-9_.+`]{0,159}$' -and ($frame.hResult -is [int] -or $frame.hResult -is [long]) -and $frame.hResult -ge [int]::MinValue -and $frame.hResult -le [int]::MaxValue -and $frame.hResultHex -is [string] -and $frame.hResultHex -ceq ('0x{0:x8}' -f [uint32]([long]$frame.hResult -band 0xffffffffL))) 'Service diagnostic frame invalid.'
+    $copy=[ordered]@{depth=$index;type=$frame.type;hResult=$frame.hResult;hResultHex=$frame.hResultHex}
+    foreach($field in @('code','nativeErrorCode','socketErrorCode','webStatus','httpStatusCode')){
+      if($null -eq $frame.PSObject.Properties[$field]){continue};$item=$frame.$field
+      if($field -cin @('nativeErrorCode','httpStatusCode')){Need (($item -is [int] -or $item -is [long]) -and $item -ge [int]::MinValue -and $item -le [int]::MaxValue -and ($field -cne 'httpStatusCode' -or ($item -ge 100 -and $item -le 599))) 'Service diagnostic numeric code invalid.'}
+      else{$pattern=if($field -ceq 'code'){'^[A-Z][A-Z0-9_]{1,70}$'}else{'^[A-Za-z][A-Za-z0-9]{0,63}$'};Need ($item -is [string] -and $item -cmatch $pattern) 'Service diagnostic code invalid.';if($field -ceq 'code'){$lastCode=$item}}
+      $copy[$field]=$item
+    };$safeFrames+=$copy
+  }
+  Need ($Value.code -ceq $lastCode) 'Service diagnostic aggregate code invalid.'
+  $safe=[ordered]@{schemaVersion=1;stage=$Value.stage;code=$Value.code;recordedAtMs=$Value.recordedAtMs;exceptionChain=$safeFrames;innerDepthLimitReached=$Value.innerDepthLimitReached;messagesIncluded=$false}
+  if($null -ne $Value.PSObject.Properties['captureExitCode']){Need (($Value.captureExitCode -is [int] -or $Value.captureExitCode -is [long]) -and $Value.captureExitCode -ge [int]::MinValue -and $Value.captureExitCode -le [int]::MaxValue) 'Capture exit code invalid.';$safe.captureExitCode=$Value.captureExitCode}
+  Need ([Text.Encoding]::UTF8.GetByteCount(($safe|ConvertTo-Json -Depth 12 -Compress)) -le 16384) 'Service diagnostic evidence bound exceeded.';return $safe
+}
+function Save-ServiceFailureEvidence {
+  $path=Join-Path $protectedRoot 'runtime\failure.json';if(-not [IO.File]::Exists($path)){return};Assert-NoReparse $path;Need (-not ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) 'Service failure file reparse point invalid.'
+  $acl=Get-Acl -LiteralPath $path;Need ($acl.AreAccessRulesProtected -and $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cin @('S-1-5-18','S-1-5-32-544')) 'Service failure file owner invalid.'
+  foreach($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){Need ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -cin @('S-1-5-18','S-1-5-32-544')) 'Service failure file ACL invalid.'}
+  $stream=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read);try{Need ($stream.Length -gt 0 -and $stream.Length -le 16384) 'Service failure file bound invalid.';$reader=[IO.StreamReader]::new($stream,[Text.UTF8Encoding]::new($false,$true),$false,1024,$true);try{$value=$reader.ReadToEnd()|ConvertFrom-Json}finally{$reader.Dispose()}}finally{$stream.Dispose()}
+  $receipt.serviceFailureDiagnostic=Select-ServiceFailureEvidence $value
 }
 function Case([string]$Name,[scriptblock]$Work){$script:acceptanceStage=$Name;$proof=& $Work;$receipt.cases+=([ordered]@{name=$Name;status='PASS';proof=$proof});return $proof}
 function User-Directory([string]$Path){$null=New-Item -ItemType Directory -Path $Path -Force;$acl=[Security.AccessControl.DirectorySecurity]::new();$acl.SetOwner([Security.Principal.SecurityIdentifier]::new($sid));$acl.SetAccessRuleProtection($true,$false);foreach($owner in @($sid,'S-1-5-18','S-1-5-32-544')){$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($owner),'FullControl','ContainerInherit,ObjectInherit','None','Allow'))};Set-Acl -LiteralPath $Path -AclObject $acl}
@@ -211,7 +241,7 @@ try{
     Assert-Cleanup $owned $mode;$receipt.cases+=@{name=$mode;status='PASS';proof=@{ownedCaptureAndRoutesRemoved=$true;baselineRestored=$true;unrelatedProcessesKilled=$false}}
   }
   $receipt.status='PASS'
-}catch{$failure=$_.Exception.Message;$receipt.failedStage=$script:acceptanceStage;$receipt.errors+=(Get-SafeExceptionDiagnostic $_ $script:acceptanceStage @($lab,$workspace,$appRoot,$dataRoot,$protectedRoot,('AUTOPILOT_SERVICE_'+$nonce)));Save-BackendDiagnostics}
+}catch{$failure=$_.Exception.Message;$receipt.failedStage=$script:acceptanceStage;$receipt.errors+=(Get-SafeExceptionDiagnostic $_ $script:acceptanceStage @($lab,$workspace,$appRoot,$dataRoot,$protectedRoot,('AUTOPILOT_SERVICE_'+$nonce)));Save-BackendDiagnostics;try{Save-ServiceFailureEvidence}catch{$receipt.errors+=@{code='SERVICE_FAILURE_DIAGNOSTIC_REJECTED'}}}
 finally{
   try{if($null -ne $stream){$stream.Dispose()}}catch{$receipt.errors+=@{code='STREAM_CLEANUP_FAILED'}}
   try{if($null -ne $parent -and -not $parent.HasExited){$null=Parent-Call @{action='quit'};Need ($parent.WaitForExit(12000)) 'Fixture parent did not exit.'}}catch{$receipt.errors+=@{code='PARENT_CLEANUP_FAILED'}}

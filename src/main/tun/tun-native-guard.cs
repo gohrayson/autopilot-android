@@ -107,7 +107,8 @@ namespace Autopilot.Tun {
     public static string SidHash(string sid){return HashBytes(Encoding.UTF8.GetBytes(sid)).Substring(0,16);}
     public static string RandomHex(int bytes){var b=new byte[bytes];using(var random=RandomNumberGenerator.Create())random.GetBytes(b);return Hex(b);}
     internal static void CloseKernelHandle(IntPtr handle){if(handle!=IntPtr.Zero)CloseHandle(handle);}
-    static IntPtr NewKillOnCloseJob(){IntPtr job=CreateJobObject(IntPtr.Zero,null);if(job==IntPtr.Zero)throw new IOException("CAPTURE_JOB_CREATE");IntPtr limits=Marshal.AllocHGlobal(144);try{for(int i=0;i<144;i++)Marshal.WriteByte(limits,i,0);Marshal.WriteInt32(limits,16,0x2000);if(!SetInformationJobObject(job,9,limits,144))throw new IOException("CAPTURE_JOB_LIMITS");return job;}catch{CloseHandle(job);throw;}finally{Marshal.FreeHGlobal(limits);}}
+    static IOException NativeFailure(string code){int native=Marshal.GetLastWin32Error();return new IOException(code,new System.ComponentModel.Win32Exception(native));}
+    static IntPtr NewKillOnCloseJob(){IntPtr job=CreateJobObject(IntPtr.Zero,null);if(job==IntPtr.Zero)throw NativeFailure("CAPTURE_JOB_CREATE");IntPtr limits=Marshal.AllocHGlobal(144);try{for(int i=0;i<144;i++)Marshal.WriteByte(limits,i,0);Marshal.WriteInt32(limits,16,0x2000);if(!SetInformationJobObject(job,9,limits,144))throw NativeFailure("CAPTURE_JOB_LIMITS");return job;}catch{CloseHandle(job);throw;}finally{Marshal.FreeHGlobal(limits);}}
     public static void BindBrokerLifetime(){if(brokerLifetimeJob!=IntPtr.Zero)return;var job=NewKillOnCloseJob();using(var self=System.Diagnostics.Process.GetCurrentProcess()){if(!AssignProcessToJobObject(job,self.Handle)){CloseHandle(job);throw new IOException("BROKER_LIFETIME_JOB_ASSIGN");}}brokerLifetimeJob=job;}
     public static CaptureChild StartCapture(string image,string directory,string profile,Action<ProcessPin> beforeResume){
       image=Full(image);directory=Full(directory);profile=Full(profile);if(!SamePath(System.IO.Path.GetDirectoryName(profile),directory)||new[]{image,directory,profile}.Any(s=>s.IndexOf('"')>=0))throw new IOException("CAPTURE_FIXED_PATH");
@@ -117,10 +118,10 @@ namespace Autopilot.Tun {
         var values=new SortedDictionary<string,string>(StringComparer.OrdinalIgnoreCase);foreach(System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables()){string key=entry.Key as string,value=entry.Value as string;if(key!=null&&value!=null&&!new[]{"HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","SKIP_SYSTEM_IPV6_CHECK"}.Contains(key,StringComparer.OrdinalIgnoreCase))values[key]=value;}
         environment=Marshal.StringToHGlobalUni(String.Join("\0",values.Select(pair=>pair.Key+"="+pair.Value))+"\0\0");var startup=new StartupInfo{cb=Marshal.SizeOf(typeof(StartupInfo))};
         string command="\""+image+"\" -d \""+directory+"\" -f \""+profile+"\"";
-        if(!CreateProcess(image,new StringBuilder(command),IntPtr.Zero,IntPtr.Zero,false,0x08000404u,environment,directory,ref startup,out created))throw new IOException("CAPTURE_CREATE_SUSPENDED");
-        if(!AssignProcessToJobObject(result.Job,created.process))throw new IOException("CAPTURE_JOB_ASSIGN");
+        if(!CreateProcess(image,new StringBuilder(command),IntPtr.Zero,IntPtr.Zero,false,0x08000404u,environment,directory,ref startup,out created))throw NativeFailure("CAPTURE_CREATE_SUSPENDED");
+        if(!AssignProcessToJobObject(result.Job,created.process))throw NativeFailure("CAPTURE_JOB_ASSIGN");
         result.Process=Process((int)created.pid);if(!SamePath(result.Process.Image,image)||ParentPid(result.Process.Process)!=System.Diagnostics.Process.GetCurrentProcess().Id)throw new IOException("CAPTURE_PROCESS_IDENTITY");
-        beforeResume(result.Process);if(ResumeThread(created.thread)==UInt32.MaxValue)throw new IOException("CAPTURE_RESUME_FAILED");resumed=true;return result;
+        beforeResume(result.Process);if(ResumeThread(created.thread)==UInt32.MaxValue)throw NativeFailure("CAPTURE_RESUME_FAILED");resumed=true;return result;
       }catch{if(created.process!=IntPtr.Zero&&!resumed)TerminateProcess(created.process,1);result.Dispose();throw;}
       finally{if(environment!=IntPtr.Zero)Marshal.FreeHGlobal(environment);if(created.thread!=IntPtr.Zero)CloseHandle(created.thread);if(created.process!=IntPtr.Zero)CloseHandle(created.process);}
     }

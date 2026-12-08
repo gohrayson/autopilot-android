@@ -69,6 +69,30 @@ namespace Autopilot.Tun {
     public int[] OwnedIndices=new int[0];public ulong[] OwnedLuids=new ulong[0];public ProcessPin Parent,Backend,Capture;public CaptureChild Child;public Dictionary<string,object> Policy,Baseline;public readonly List<IDisposable> Pins=new List<IDisposable>();
     public void Dispose(){if(Parent!=null)Parent.Dispose();if(Backend!=null)Backend.Dispose();if(Child!=null){Child.Dispose();Child=null;Capture=null;}else if(Capture!=null)Capture.Dispose();WinGuard.Dispose(Pins);}
   }
+  // This is a message-free formatter, not a new privileged query surface. The
+  // fixed private file is overwritten in place and never contains config,
+  // controller paths/secrets, exception messages, stacks or arbitrary labels.
+  public static class TunFailureDiagnostic {
+    static readonly string[] Stages={"capture-authorize","capture-baseline","capture-identity","capture-policy","capture-directory","capture-profile","capture-geo","capture-authority","capture-journal","capture-spawn","capture-ready","capture-enable","capture-watch","capture-commit"};
+    public static Dictionary<string,object> Build(string stage,Exception error,long recordedAtMs,int? captureExitCode){
+      if(!Stages.Contains(stage,StringComparer.Ordinal)||error==null||recordedAtMs<1||recordedAtMs>9007199254740991L)throw new IOException("FAILURE_DIAGNOSTIC_INPUT");
+      var frames=new List<object>();string code="TUN_SERVICE_OPERATION_FAILED";int depth=0;
+      for(;error!=null&&depth<6;depth++,error=error.InnerException){
+        string type=error.GetType().FullName;if(type==null||!System.Text.RegularExpressions.Regex.IsMatch(type,"^[A-Za-z][A-Za-z0-9_.+`]{0,159}$"))type="System.Exception";
+        var frame=new Dictionary<string,object>{{"depth",depth},{"type",type},{"hResult",error.HResult},{"hResultHex","0x"+unchecked((uint)error.HResult).ToString("x8",CultureInfo.InvariantCulture)}};
+        if(System.Text.RegularExpressions.Regex.IsMatch(error.Message??"","^[A-Z][A-Z0-9_]{1,70}$")){code=error.Message;frame["code"]=code;}
+        var native=error as System.ComponentModel.Win32Exception;if(native!=null)frame["nativeErrorCode"]=native.NativeErrorCode;
+        var socket=error as SocketException;if(socket!=null)frame["socketErrorCode"]=socket.SocketErrorCode.ToString();
+        var web=error as WebException;if(web!=null){frame["webStatus"]=web.Status.ToString();var response=web.Response as HttpWebResponse;if(response!=null)frame["httpStatusCode"]=(int)response.StatusCode;}
+        frames.Add(frame);
+      }
+      var result=new Dictionary<string,object>{{"schemaVersion",1},{"stage",stage},{"code",code},{"recordedAtMs",recordedAtMs},{"exceptionChain",frames.ToArray()},{"innerDepthLimitReached",error!=null},{"messagesIncluded",false}};
+      if(captureExitCode.HasValue)result["captureExitCode"]=captureExitCode.Value;
+      // Enforce the persisted bound with the same strict serializer used by the
+      // broker, without exposing diagnostics through the caller's RPC response.
+      SafeJson.Encode(result,16384);return result;
+    }
+  }
   public sealed class TunBroker : IDisposable {
     readonly TunConfiguration cfg;readonly object gate=new object();readonly ManualResetEvent started=new ManualResetEvent(false);readonly HashSet<string> finished=new HashSet<string>(StringComparer.Ordinal);
     Thread pipeThread,monitorThread;NamedPipeServerStream waiting;volatile bool running=true;Exception startError;CaptureLease lease;ApprovedAppSession approvedApp;string phase="stopped",cleanupOutcome="none";bool cleanupPending=false,restorationVerified=false;string failureCode=null;
@@ -76,6 +100,10 @@ namespace Autopilot.Tun {
     // Only one capture may exist and fresh starts require observed cleanup.
     // Session identities stay unique; the protected data/cache slot is reused.
     string CaptureRuntimeDirectory {get{return Path.Combine(cfg.Root,"runtime","capture");}}
+    void RememberCaptureFailure(string stage,Exception error,CaptureLease value){try{
+      int? exitCode=null;try{if(value!=null&&value.Capture!=null&&!value.Capture.Alive)exitCode=value.Capture.Process.ExitCode;}catch{}
+      string file=Path.Combine(cfg.Root,"runtime","failure.json");var diagnostic=TunFailureDiagnostic.Build(stage,error,NowMs(),exitCode);WinGuard.WriteAdmin(file,SafeJson.Encode(diagnostic,16384),File.Exists(file));
+    }catch{/* A diagnostic write must not replace the original failure/cleanup. */}}
     public TunBroker(TunConfiguration configuration){cfg=configuration;}
     public void Start(){WinGuard.BindBrokerLifetime();lock(gate){Recover();}pipeThread=new Thread(PipeLoop){IsBackground=true};monitorThread=new Thread(Monitor){IsBackground=true};pipeThread.Start();monitorThread.Start();if(!started.WaitOne(4000)||startError!=null)throw new IOException("PIPE_START_FAILED");}
     NamedPipeServerStream NewPipe(){var security=new PipeSecurity();security.SetOwner(new SecurityIdentifier(WinGuard.SystemSid));security.SetAccessRuleProtection(true,false);security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier("S-1-5-2"),PipeAccessRights.FullControl,AccessControlType.Deny));foreach(string sid in new[]{WinGuard.SystemSid,WinGuard.Admins})security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(sid),PipeAccessRights.FullControl,AccessControlType.Allow));security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(cfg.UserSid),PipeAccessRights.ReadWrite,AccessControlType.Allow));return new NamedPipeServerStream(cfg.PipeName,PipeDirection.InOut,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous,524292,16388,security);}
@@ -113,7 +141,8 @@ namespace Autopilot.Tun {
           string actual=InspectRoute(Api(lease,"GET","/connections",null,false),domain,sourcePort);return new{protocolVersion=1,ok=true,domain=domain,actual=actual,checkedAtMs=NowMs()};
         }}
         if(action!="start"&&action!="update")throw new IOException("UNSUPPORTED_ACTION");PolicyGuard.Exact(input,new[]{"sessionId","parentPid","parentTicks","backendPid","backendTicks","backendPort","policy"});var policy=input["policy"] as Dictionary<string,object>;if(policy==null)throw new IOException("POLICY_OBJECT");
-        using(var authorized=Authorize(clientPid,input,true)){
+        AuthorizedRequest captureAuthorized;try{captureAuthorized=Authorize(clientPid,input,true);}catch(Exception error){RememberCaptureFailure("capture-authorize",error,null);throw;}
+        using(var authorized=captureAuthorized){
           string id=Session(input);if(cleanupPending)throw new IOException("CLEANUP_PENDING");if(lease==null){if(action!="start"||finished.Contains(id))throw new IOException("SESSION_NOT_STARTABLE");StartCapture(id,input,policy,authorized);}else{
             if(lease.Id!=id||lease.Parent.Pid!=authorized.Parent.Pid||lease.Parent.Ticks!=authorized.Parent.Ticks)throw new IOException("SESSION_OWNER");UpdateCapture(input,policy,authorized);
           }Refresh();return Status();
@@ -133,18 +162,19 @@ namespace Autopilot.Tun {
     void WriteProfile(CaptureLease value,Dictionary<string,object> policy){string json=Profile.BuildJson(policy,Context(value));WinGuard.WriteAdmin(value.ProfilePath,Encoding.UTF8.GetBytes(json),File.Exists(value.ProfilePath));}
     void EnsureRuntimeGeo(CaptureLease value){string file=Path.Combine(value.Directory,"geoip.metadb");bool exists=File.Exists(file);if(exists){using(var pin=WinGuard.Pin(file,false,null)){WinGuard.AdminOnly(file,false);if(WinGuard.Hash(file)==cfg.GeoHash)return;}}WinGuard.WriteAdmin(file,File.ReadAllBytes(cfg.GeoPath),exists);}
     void StartCapture(string id,Dictionary<string,object> input,Dictionary<string,object> policy,AuthorizedRequest authorized){
-      var baseline=WinGuard.ObserveNetwork();string device="AP-TUN-"+WinGuard.RandomHex(6);if(baseline.Adapters.Any(a=>a.Name==device))throw new IOException("CAPTURE_DEVICE_COLLISION");
-      var value=new CaptureLease{Id=id,Device=device,Directory=CaptureRuntimeDirectory,Secret=WinGuard.RandomHex(32),ControlPort=FreePort(),BackendPort=PolicyGuard.Number(input,"backendPort"),BackendPid=authorized.Backend.Pid,BackendTicks=authorized.Backend.Ticks,Policy=policy,Baseline=SafeJson.Decode(Encoding.UTF8.GetString(SafeJson.Encode(baseline.Baseline(),524288)),524288)};
-      value.PolicyFingerprint=NormalizePolicy(policy,Context(value));
-      WinGuard.MakeAdminDirectory(value.Directory);value.ProfilePath=Path.Combine(value.Directory,"profile.json");
-      lease=value;phase="starting";failureCode=null;restorationVerified=false;cleanupOutcome="none";try{
-        WriteProfile(value,policy);EnsureRuntimeGeo(value);
-        value.Parent=authorized.Parent;authorized.Parent=null;value.Backend=authorized.Backend;authorized.Backend=null;
+      CaptureLease value=null;string stage="capture-baseline";try{
+        var baseline=WinGuard.ObserveNetwork();stage="capture-identity";string device="AP-TUN-"+WinGuard.RandomHex(6);if(baseline.Adapters.Any(a=>a.Name==device))throw new IOException("CAPTURE_DEVICE_COLLISION");
+        value=new CaptureLease{Id=id,Device=device,Directory=CaptureRuntimeDirectory,Secret=WinGuard.RandomHex(32),ControlPort=FreePort(),BackendPort=PolicyGuard.Number(input,"backendPort"),BackendPid=authorized.Backend.Pid,BackendTicks=authorized.Backend.Ticks,Policy=policy,Baseline=SafeJson.Decode(Encoding.UTF8.GetString(SafeJson.Encode(baseline.Baseline(),524288)),524288)};
+        stage="capture-policy";value.PolicyFingerprint=NormalizePolicy(policy,Context(value));
+        stage="capture-directory";WinGuard.MakeAdminDirectory(value.Directory);value.ProfilePath=Path.Combine(value.Directory,"profile.json");
+        lease=value;phase="starting";failureCode=null;restorationVerified=false;cleanupOutcome="none";
+        stage="capture-profile";WriteProfile(value,policy);stage="capture-geo";EnsureRuntimeGeo(value);
+        stage="capture-authority";value.Parent=authorized.Parent;authorized.Parent=null;value.Backend=authorized.Backend;authorized.Backend=null;
         foreach(var pin in authorized.Pins)value.Pins.Add(pin);authorized.Pins.Clear();
-        SaveLease();value.Child=WinGuard.StartCapture(cfg.NativePath,value.Directory,value.ProfilePath,delegate(ProcessPin child){value.Capture=child;SaveLease();});
-        DateTime end=DateTime.UtcNow.AddSeconds(30);bool ready=false;while(DateTime.UtcNow<end&&value.Capture.Alive){if(value.Parent==null||!value.Parent.Alive)throw new IOException("PARENT_EXITED_DURING_START");if(value.Backend==null||!value.Backend.Alive)throw new IOException("BACKEND_EXITED_DURING_START");try{Ready(value);ready=true;break;}catch{Thread.Sleep(200);}}
-        if(!ready)throw new IOException("CAPTURE_NOT_READY");if(value.Parent==null||!value.Parent.Alive)throw new IOException("PARENT_EXITED_DURING_START");if(value.Backend==null||!value.Backend.Alive)throw new IOException("BACKEND_EXITED_DURING_START");EnableBackend(value);WatchBackend(value,value.Backend);phase="running";SaveLease();
-      }catch(Exception error){failureCode=Code(error);StopCapture("start-failed");if(!cleanupPending)phase="error";throw;}
+        stage="capture-journal";SaveLease();stage="capture-spawn";value.Child=WinGuard.StartCapture(cfg.NativePath,value.Directory,value.ProfilePath,delegate(ProcessPin child){value.Capture=child;SaveLease();});
+        stage="capture-ready";Exception lastReadyError=null;DateTime end=DateTime.UtcNow.AddSeconds(30);bool ready=false;while(DateTime.UtcNow<end&&value.Capture.Alive){if(value.Parent==null||!value.Parent.Alive)throw new IOException("PARENT_EXITED_DURING_START");if(value.Backend==null||!value.Backend.Alive)throw new IOException("BACKEND_EXITED_DURING_START");try{Ready(value);ready=true;break;}catch(Exception error){lastReadyError=error;Thread.Sleep(200);}}
+        if(!ready)throw new IOException("CAPTURE_NOT_READY",lastReadyError);if(value.Parent==null||!value.Parent.Alive)throw new IOException("PARENT_EXITED_DURING_START");if(value.Backend==null||!value.Backend.Alive)throw new IOException("BACKEND_EXITED_DURING_START");stage="capture-enable";EnableBackend(value);stage="capture-watch";WatchBackend(value,value.Backend);phase="running";stage="capture-commit";SaveLease();
+      }catch(Exception error){RememberCaptureFailure(stage,error,value);if(value!=null&&lease==value){failureCode=Code(error);StopCapture("start-failed");if(!cleanupPending)phase="error";}throw;}
     }
     void UpdateCapture(Dictionary<string,object> input,Dictionary<string,object> policy,AuthorizedRequest authorized){
       if(lease.Capture==null||!lease.Capture.Alive)throw new IOException("CAPTURE_EXITED");string nextPolicy=NormalizePolicy(policy,Context(lease));bool policyChanged=!String.Equals(lease.PolicyFingerprint,nextPolicy,StringComparison.Ordinal);var previousPort=lease.BackendPort;var previousPolicy=lease.Policy;var oldBackend=lease.Backend;bool committed=false;lease.PolicyConnectionsClosed=false;
