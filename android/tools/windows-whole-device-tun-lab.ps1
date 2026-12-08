@@ -636,21 +636,99 @@ public sealed class WholeDeviceStream : IDisposable {
     public void Dispose() { cancel.Cancel(); client.Dispose(); if (!task.Wait(10000)) throw new TimeoutException("STREAM_TASK_CLEANUP"); cancel.Dispose(); }
 }
 
+public sealed class RestrictedOutputCapture {
+    public const int MaximumStoredBytes = 262144;
+    public readonly string FilePath;
+    public readonly Task Completion;
+    public long BytesObserved;
+    public int BytesStored;
+    public string Failure;
+    readonly FileStream source;
+    internal RestrictedOutputCapture(string path, FileStream input) {
+        FilePath = path; source = input;
+        var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 4096, FileOptions.None);
+        Completion = Task.Run(() => {
+            try {
+                using (source) using (output) {
+                    byte[] buffer = new byte[4096]; int count;
+                    while ((count = source.Read(buffer, 0, buffer.Length)) > 0) {
+                        Interlocked.Add(ref BytesObserved, count);
+                        int store = Math.Min(count, MaximumStoredBytes - BytesStored);
+                        if (store > 0) { output.Write(buffer, 0, store); output.Flush(); BytesStored += store; }
+                        // Continue draining after the storage cap: a noisy child
+                        // must neither fill disk nor deadlock on its stdout pipe.
+                    }
+                }
+            } catch (Exception error) { Failure = error.GetType().Name; }
+        });
+    }
+}
+public sealed class RestrictedLaunchRecord {
+    public int Pid;
+    public DateTime Started;
+    public string Executable;
+    public string Stage;
+    public int? ExitCode;
+    public Process Process;
+    public RestrictedOutputCapture Stdout;
+    public RestrictedOutputCapture Stderr;
+    public bool SuspendedIdentityRecorded;
+    public bool ExplicitHandleList;
+    public bool FailureTerminationVerified;
+    public string FailureCode;
+}
 public static class RestrictedBackend {
     [StructLayout(LayoutKind.Sequential)] struct SidAndAttributes { public IntPtr Sid; public uint Attributes; }
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Startup { public int cb; public string reserved, desktop, title; public int x, y, xSize, ySize, xChars, yChars, fill, flags; public short show, cbReserved; public IntPtr reserved2, input, output, error; }
+    [StructLayout(LayoutKind.Sequential)] struct StartupEx { public Startup Startup; public IntPtr Attributes; }
+    [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes { public int Length; public IntPtr Descriptor; [MarshalAs(UnmanagedType.Bool)] public bool Inherit; }
     [StructLayout(LayoutKind.Sequential)] struct ProcessInformation { public IntPtr process, thread; public int pid, tid; }
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool CreateRestrictedToken(IntPtr existing, uint flags, uint disabledCount, [In] SidAndAttributes[] disabled, uint deletedCount, IntPtr deleted, uint restrictedCount, IntPtr restricted, out IntPtr token);
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr token, int informationClass, IntPtr information, int size);
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessAsUserW(IntPtr token, string application, StringBuilder command, IntPtr processSecurity, IntPtr threadSecurity, bool inherit, uint flags, IntPtr environment, string directory, ref Startup startup, out ProcessInformation result);
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessWithTokenW(IntPtr token, uint logonFlags, string application, StringBuilder command, uint flags, IntPtr environment, string directory, ref Startup startup, out ProcessInformation result);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessAsUserW(IntPtr token, string application, StringBuilder command, IntPtr processSecurity, IntPtr threadSecurity, bool inherit, uint flags, IntPtr environment, string directory, ref StartupEx startup, out ProcessInformation result);
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr information, int size, out int required);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CreatePipe(out IntPtr read, out IntPtr write, ref SecurityAttributes security, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateFileW(string name, uint access, uint share, ref SecurityAttributes security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool InitializeProcThreadAttributeList(IntPtr attributes, int count, int flags, ref IntPtr size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool UpdateProcThreadAttribute(IntPtr attributes, uint flags, IntPtr attribute, IntPtr value, IntPtr size, IntPtr previous, IntPtr returned);
+    [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr attributes);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern uint ResumeThread(IntPtr thread);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr process, uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    static readonly ConcurrentDictionary<int, RestrictedLaunchRecord> launches = new ConcurrentDictionary<int, RestrictedLaunchRecord>();
+    public static RestrictedLaunchRecord LastFailedLaunch { get; private set; }
+    public static RestrictedLaunchRecord Launch(int pid) { if (!launches.TryGetValue(pid, out RestrictedLaunchRecord value)) throw new IOException("OWNED_LAUNCH_RECORD_MISSING"); return value; }
     static IntPtr Sid(string text) { var sid = new SecurityIdentifier(text); byte[] bytes = new byte[sid.BinaryLength]; sid.GetBinaryForm(bytes, 0); IntPtr result = Marshal.AllocHGlobal(bytes.Length); Marshal.Copy(bytes, 0, result, bytes.Length); return result; }
-    public static Process Start(string executable, string configuration, string directory) {
+    static string OutputPath(string path, string directory, string name) {
+        string expected = Path.Combine(Path.GetFullPath(directory), name);
+        if (path == null) path = expected;
+        if (!String.Equals(Path.GetFullPath(path), expected, StringComparison.OrdinalIgnoreCase) || File.Exists(path)) throw new IOException("OWNED_OUTPUT_PATH");
+        for (var cursor = new DirectoryInfo(directory); cursor != null; cursor = cursor.Parent) if ((cursor.Attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("OWNED_OUTPUT_REPARSE");
+        return expected;
+    }
+    static RestrictedOutputCapture Capture(string path, ref IntPtr write) {
+        var security = new SecurityAttributes { Length = Marshal.SizeOf<SecurityAttributes>(), Inherit = true };
+        IntPtr read;
+        if (!CreatePipe(out read, out write, ref security, 0)) throw new IOException("OWNED_OUTPUT_PIPE_" + Marshal.GetLastWin32Error());
+        var safeRead = new Microsoft.Win32.SafeHandles.SafeFileHandle(read, true);
+        try {
+            if (!SetHandleInformation(read, 1, 0)) throw new IOException("OWNED_OUTPUT_READ_INHERIT_" + Marshal.GetLastWin32Error());
+            return new RestrictedOutputCapture(path, new FileStream(safeRead, FileAccess.Read, 4096, false));
+        } catch { safeRead.Dispose(); throw; }
+    }
+    public static Process Start(string executable, string configuration, string directory, string stdoutPath = null, string stderrPath = null) {
+        LastFailedLaunch = null;
         if (executable.Contains("\"") || configuration.Contains("\"") || directory.Contains("\"")) throw new IOException("TRUSTED_BACKEND_PATH");
-        IntPtr original = IntPtr.Zero, restricted = IntPtr.Zero, admin = IntPtr.Zero, medium = IntPtr.Zero, label = IntPtr.Zero, environment = IntPtr.Zero; ProcessInformation result = new ProcessInformation();
+        stdoutPath = OutputPath(stdoutPath, directory, "restricted-stdout.private"); stderrPath = OutputPath(stderrPath, directory, "restricted-stderr.private");
+        IntPtr original = IntPtr.Zero, restricted = IntPtr.Zero, admin = IntPtr.Zero, label = IntPtr.Zero, environment = IntPtr.Zero;
+        IntPtr stdoutWrite = IntPtr.Zero, stderrWrite = IntPtr.Zero, input = IntPtr.Zero, attributes = IntPtr.Zero, handleValues = IntPtr.Zero;
+        bool attributesInitialized = false; ProcessInformation result = new ProcessInformation();
+        var record = new RestrictedLaunchRecord { Executable = Path.GetFullPath(executable), Stage = "restricted-token" };
         try {
             if (!OpenProcessToken(Process.GetCurrentProcess().Handle, 0x1ff, out original)) throw new IOException("OPEN_PARENT_TOKEN_" + Marshal.GetLastWin32Error());
             admin = Sid("S-1-5-32-544"); if (!CreateRestrictedToken(original, 1, 1, new[] { new SidAndAttributes { Sid = admin, Attributes = 0 } }, 0, IntPtr.Zero, 0, IntPtr.Zero, out restricted)) throw new IOException("RESTRICT_TOKEN_" + Marshal.GetLastWin32Error());
@@ -662,12 +740,54 @@ public static class RestrictedBackend {
             foreach (string key in new[] { "SystemRoot", "WINDIR", "PATH", "USERPROFILE", "APPDATA", "LOCALAPPDATA" }) { string value = Environment.GetEnvironmentVariable(key); if (!String.IsNullOrEmpty(value)) env[key] = value; }
             env["TEMP"] = directory; env["TMP"] = directory; env["SKIP_SYSTEM_IPV6_CHECK"] = "1";
             string block = String.Join("\0", env.Select(pair => pair.Key + "=" + pair.Value)) + "\0\0"; environment = Marshal.StringToHGlobalUni(block);
-            var startup = new Startup { cb = Marshal.SizeOf<Startup>() }; string command = "\"" + executable + "\" -d \"" + directory + "\" -f \"" + configuration + "\"";
-            bool launched = CreateProcessAsUserW(restricted, executable, new StringBuilder(command), IntPtr.Zero, IntPtr.Zero, false, 0x08000400, environment, directory, ref startup, out result);
-            if (!launched && Marshal.GetLastWin32Error() == 1314) launched = CreateProcessWithTokenW(restricted, 0, executable, new StringBuilder(command), 0x08000400, environment, directory, ref startup, out result);
-            if (!launched) throw new IOException("RESTRICTED_CHILD_START_" + Marshal.GetLastWin32Error());
-            var process = Process.GetProcessById(result.pid); IntPtr handle = process.Handle; return process;
-        } finally { if (result.thread != IntPtr.Zero) CloseHandle(result.thread); if (result.process != IntPtr.Zero) CloseHandle(result.process); if (original != IntPtr.Zero) CloseHandle(original); if (restricted != IntPtr.Zero) CloseHandle(restricted); foreach (IntPtr value in new[] { admin, medium, label, environment }) if (value != IntPtr.Zero) Marshal.FreeHGlobal(value); }
+            record.Stage = "owned-output-handles";
+            record.Stdout = Capture(stdoutPath, ref stdoutWrite); record.Stderr = Capture(stderrPath, ref stderrWrite);
+            var security = new SecurityAttributes { Length = Marshal.SizeOf<SecurityAttributes>(), Inherit = true };
+            input = CreateFileW("NUL", 0x80000000, 3, ref security, 3, 0x80, IntPtr.Zero);
+            if (input == IntPtr.Zero || input == new IntPtr(-1)) throw new IOException("OWNED_STDIN_HANDLE_" + Marshal.GetLastWin32Error());
+            IntPtr attributeBytes = IntPtr.Zero; InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attributeBytes);
+            if (attributeBytes.ToInt64() < 1 || attributeBytes.ToInt64() > 65536) throw new IOException("OWNED_HANDLE_LIST_BOUND");
+            attributes = Marshal.AllocHGlobal(attributeBytes);
+            if (!InitializeProcThreadAttributeList(attributes, 1, 0, ref attributeBytes)) throw new IOException("OWNED_HANDLE_LIST_INIT_" + Marshal.GetLastWin32Error());
+            attributesInitialized = true; handleValues = Marshal.AllocHGlobal(IntPtr.Size * 3);
+            Marshal.Copy(new[] { input, stdoutWrite, stderrWrite }, 0, handleValues, 3);
+            if (!UpdateProcThreadAttribute(attributes, 0, new IntPtr(0x20002), handleValues, new IntPtr(IntPtr.Size * 3), IntPtr.Zero, IntPtr.Zero)) throw new IOException("OWNED_HANDLE_LIST_UPDATE_" + Marshal.GetLastWin32Error());
+            var startup = new StartupEx { Startup = new Startup { cb = Marshal.SizeOf<StartupEx>(), flags = 0x100, input = input, output = stdoutWrite, error = stderrWrite }, Attributes = attributes };
+            string command = "\"" + executable + "\" -d \"" + directory + "\" -f \"" + configuration + "\"";
+            record.Stage = "create-restricted-suspended";
+            // Explicit HANDLE_LIST plus bInheritHandles=true restrict inheritance
+            // to owned stdout/stderr and fixed NUL input. No generic fallback.
+            if (!CreateProcessAsUserW(restricted, executable, new StringBuilder(command), IntPtr.Zero, IntPtr.Zero, true, 0x08080404, environment, directory, ref startup, out result)) throw new IOException("RESTRICTED_CHILD_START_" + Marshal.GetLastWin32Error());
+            record.Pid = result.pid; record.ExplicitHandleList = true;
+            // Register the exact kernel-created PID/path before any process or
+            // token inspection. A pre-resume failure terminates only this handle.
+            if (!launches.TryAdd(result.pid, record)) throw new IOException("OWNED_LAUNCH_PID_COLLISION");
+            long created, exited, kernel, user;
+            if (!GetProcessTimes(result.process, out created, out exited, out kernel, out user) || created <= 0) throw new IOException("OWNED_LAUNCH_BIRTH_" + Marshal.GetLastWin32Error());
+            record.Started = DateTime.FromFileTimeUtc(created); record.Stage = "suspended-identity";
+            var process = Process.GetProcessById(result.pid); IntPtr handle = process.Handle; DateTime cachedStarted = process.StartTime.ToUniversalTime();
+            if (Math.Abs((cachedStarted - record.Started).TotalMilliseconds) > 1) throw new IOException("OWNED_LAUNCH_BIRTH_MISMATCH");
+            record.Process = process; record.SuspendedIdentityRecorded = true; record.Stage = "resume-owned-child";
+            if (ResumeThread(result.thread) == UInt32.MaxValue) throw new IOException("OWNED_LAUNCH_RESUME_" + Marshal.GetLastWin32Error());
+            record.Stage = "launched"; return process;
+        } catch (Exception error) {
+            LastFailedLaunch = record;
+            record.FailureCode = System.Text.RegularExpressions.Regex.IsMatch(error.Message, "^[A-Z][A-Z0-9_]{1,100}$") ? error.Message : "RESTRICTED_LAUNCH_" + error.GetType().Name.ToUpperInvariant();
+            if (result.process != IntPtr.Zero) {
+                // This is the exact process handle returned by our own suspended
+                // creation, never a reopened PID or an unrelated process.
+                if (!TerminateProcess(result.process, 0xff01) && WaitForSingleObject(result.process, 0) != 0) record.Stage += "-termination-unverified";
+                record.FailureTerminationVerified = WaitForSingleObject(result.process, 10000) == 0;
+                if (GetExitCodeProcess(result.process, out uint code) && code != 259) record.ExitCode = unchecked((int)code);
+            } else record.FailureTerminationVerified = true;
+            throw;
+        } finally {
+            foreach (IntPtr value in new[] { stdoutWrite, stderrWrite, input }) if (value != IntPtr.Zero && value != new IntPtr(-1)) CloseHandle(value);
+            if (attributesInitialized) DeleteProcThreadAttributeList(attributes);
+            foreach (IntPtr value in new[] { attributes, handleValues, admin, label, environment }) if (value != IntPtr.Zero) Marshal.FreeHGlobal(value);
+            if (result.thread != IntPtr.Zero) CloseHandle(result.thread); if (result.process != IntPtr.Zero) CloseHandle(result.process);
+            if (original != IntPtr.Zero) CloseHandle(original); if (restricted != IntPtr.Zero) CloseHandle(restricted);
+        }
     }
     public static Dictionary<string, object> Token(Process process) {
         IntPtr token; if (!OpenProcessToken(process.Handle, 8, out token)) throw new IOException("READ_CHILD_TOKEN");
@@ -708,7 +828,7 @@ $receipt = [ordered]@{
     startedAt = [DateTime]::UtcNow.ToString('o'); nativePins = $pins
     defaultRouteCoverage = $false; systemResolverCoverage = $false; productionServiceCoverage = $false
     realProviderCoverage = $false; rebootCoverage = $false; hostNicDnsWritten = $false
-    stages = @(); cleanup = @(); errors = @(); certificate = $null
+    stages = @(); children = @(); cleanup = @(); errors = @(); certificate = $null
 }
 $ownedChildren = [Collections.Generic.List[object]]::new()
 $ownedAdapters = [Collections.Generic.List[object]]::new()
@@ -724,11 +844,21 @@ function New-OwnedDirectory([string]$Name) {
     return $directory
 }
 function Start-PinnedChild([string]$Phase, [string]$Executable, [string]$Directory, [string]$Configuration, [bool]$Restricted) {
+    if($Phase -cnotmatch '^[a-z0-9][a-z0-9-]{0,79}$'){throw 'Owned child phase rejected.'}
     if ((Get-Sha $Executable) -cne $pins.exeSha256) { throw 'Native child bytes changed.' }
     $privateProfile=[IO.File]::ReadAllText((Assert-LabPath $Configuration)) | ConvertFrom-Json
-    $process = $null; $stdout = $null; $stderr = $null
+    $process = $null; $stdout = $null; $stderr = $null; $launch=$null; $launchError=$null
     if ($Restricted) {
-        $process = [RestrictedBackend]::Start((Assert-LabPath $Executable), (Assert-LabPath $Configuration), (Assert-LabPath $Directory))
+        $stdoutPath=Assert-LabPath (Join-Path $Directory 'restricted-stdout.private')
+        $stderrPath=Assert-LabPath (Join-Path $Directory 'restricted-stderr.private')
+        try{
+            $process = [RestrictedBackend]::Start((Assert-LabPath $Executable), (Assert-LabPath $Configuration), (Assert-LabPath $Directory),$stdoutPath,$stderrPath)
+            $launch=[RestrictedBackend]::Launch($process.Id)
+        }catch{
+            $launchError=$_;$launch=[RestrictedBackend]::LastFailedLaunch
+            if($null -eq $launch){throw}
+            $process=$launch.Process
+        }
     } else {
         $psi = [Diagnostics.ProcessStartInfo]::new()
         $psi.FileName = Assert-LabPath $Executable; $psi.WorkingDirectory = Assert-LabPath $Directory
@@ -740,33 +870,82 @@ function Start-PinnedChild([string]$Phase, [string]$Executable, [string]$Directo
         if (-not $process.Start()) { throw 'Pinned native child did not start.' }
         $stdout = $process.StandardOutput.ReadToEndAsync(); $stderr = $process.StandardError.ReadToEndAsync()
     }
-    $null = $process.Handle
-    $child = [pscustomobject]@{ Process=$process; Phase=$Phase; Executable=[IO.Path]::GetFullPath($Executable); Started=$process.StartTime.ToUniversalTime(); Stdout=$stdout; Stderr=$stderr; Logged=$false; Restricted=$Restricted; PrivateControllerSecret=[string]$privateProfile.secret }
+    $started=if($null -ne $launch){if($launch.Started -ne [DateTime]::MinValue){$launch.Started}else{$null}}else{$process.StartTime.ToUniversalTime()}
+    $childPid=if($null -ne $launch){$launch.Pid}else{$process.Id}
+    $diagnostic=[ordered]@{phase=$Phase;pid=$childPid;startedAt=if($null -ne $started){$started.ToString('o')}else{$null};imageSha256=$pins.exeSha256;restricted=$Restricted;stage='launched';exitCode=$null;exitCodeHex=$null;termination='not-observed';stdout=$null;stderr=$null}
+    $child = [pscustomobject]@{ Process=$process; Pid=$childPid; Phase=$Phase; Executable=[IO.Path]::GetFullPath($Executable); Started=$started; Stdout=$stdout; Stderr=$stderr; Logged=$false; Restricted=$Restricted; PrivateControllerSecret=[string]$privateProfile.secret; RestrictedLaunch=$launch; StartupStage='launched'; Diagnostic=$diagnostic; LabTerminated=$false }
+    # Own PID/birth/path and diagnostics before inspecting the postlaunch token.
+    # RestrictedBackend also recorded them while its exact child was suspended.
     $ownedChildren.Add($child)
-    $token = [RestrictedBackend]::Token($process)
-    if ($Restricted -and ($token.isAdministrator -isnot [bool] -or $token.isAdministrator -or $token.integrityRid -gt 8192 -or -not $token.isRestrictedMedium)) { throw 'Ordinary backend has an elevated or unverified token.' }
+    if(-not $receipt.Contains('children')){$receipt['children']=@()}
+    $receipt.children+=$diagnostic
+    if($null -ne $launch){$diagnostic['suspendedIdentityRecorded']=$launch.SuspendedIdentityRecorded;$diagnostic['explicitOwnedHandleList']=$launch.ExplicitHandleList}
+    if($null -ne $launchError){
+        $child.StartupStage=$launch.Stage;$diagnostic['launchFailureCode']=$launch.FailureCode;$diagnostic['launchFailureTerminationVerified']=$launch.FailureTerminationVerified
+        Save-ChildDiagnostics $child
+        throw "Owned child $Phase failed at $($launch.Stage): $($launch.FailureCode)."
+    }
+    $child.StartupStage='token-inspection'
+    try{
+        $token = [RestrictedBackend]::Token($process)
+        if ($Restricted -and ($token.isAdministrator -isnot [bool] -or $token.isAdministrator -or $token.integrityRid -gt 8192 -or -not $token.tokenHasRestrictions -or -not $token.isRestrictedMedium)) { throw 'Ordinary backend has an elevated or unverified token.' }
+    }catch{$child.StartupStage='token-inspection-failed';if($process.HasExited){Save-ChildDiagnostics $child};throw}
+    $child.StartupStage='token-verified';$diagnostic['tokenProof']=$token
     $child | Add-Member -NotePropertyName TokenProof -NotePropertyValue $token
     return $child
 }
+function Save-ChildDiagnostics($Child) {
+    $diagnostic=$Child.Diagnostic;$diagnostic.stage=$Child.StartupStage
+    $process=$Child.Process;$exited=$null -eq $process -or $process.HasExited
+    if($null -ne $process -and $process.HasExited){$diagnostic.exitCode=[int]$process.ExitCode}
+    elseif($null -ne $Child.RestrictedLaunch -and $null -ne $Child.RestrictedLaunch.ExitCode){$diagnostic.exitCode=[int]$Child.RestrictedLaunch.ExitCode}
+    if($null -ne $diagnostic.exitCode){$diagnostic.exitCodeHex='0x'+[BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$diagnostic.exitCode),0).ToString('X8')}
+    if($Child.LabTerminated){$diagnostic.termination='owned-lab-termination'}elseif($exited){$diagnostic.termination='exited'}
+    $texts=@()
+    foreach($name in @('stdout','stderr')){
+        $text='';$observed=0L;$stored=0;$truncated=$false;$drained=$true;$captureFailure=$null
+        if($null -ne $Child.RestrictedLaunch){
+            $capture=if($name -ceq 'stdout'){$Child.RestrictedLaunch.Stdout}else{$Child.RestrictedLaunch.Stderr}
+            if($null -ne $capture){
+                $drained=$capture.Completion.Wait(5000);$observed=$capture.BytesObserved;$stored=$capture.BytesStored;$captureFailure=$capture.Failure
+                $file=Assert-LabPath $capture.FilePath
+                if((Test-Path -LiteralPath $file) -and (Get-Item -LiteralPath $file).Length -le [RestrictedOutputCapture]::MaximumStoredBytes){$text=[Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($file))}else{throw 'Owned private output file exceeded its byte cap or disappeared.'}
+                $truncated=$observed -gt $stored
+            }
+        }else{
+            $task=if($name -ceq 'stdout'){$Child.Stdout}else{$Child.Stderr}
+            if($null -ne $task){$drained=$task.Wait(5000);if($drained){$raw=[Text.Encoding]::UTF8.GetBytes($task.Result);$observed=$raw.Length;$stored=[Math]::Min($raw.Length,262144);$truncated=$raw.Length -gt $stored;$text=[Text.Encoding]::UTF8.GetString($raw,0,$stored)}}
+        }
+        foreach($secret in @($Child.PrivateControllerSecret,$(if($null -ne $fixture){$fixture.Marker}else{$null}))){
+            if(-not [string]::IsNullOrEmpty($secret)){
+                $text=$text.Replace($secret,'<private-fixture-token>')
+                if($truncated){for($length=$secret.Length-1;$length -ge 1;$length--){if($text.EndsWith($secret.Substring(0,$length),[StringComparison]::Ordinal)){$text=$text.Substring(0,$text.Length-$length)+'<truncated-private-token>';break}}}
+            }
+        }
+        $text=$text.Replace($lab,'<owned-lab>')
+        $fileName="$($Child.Phase)-$name.log"
+        [IO.File]::WriteAllText((Assert-LabPath (Join-Path $results $fileName)),$text,[Text.UTF8Encoding]::new($false))
+        $diagnostic[$name]=[ordered]@{file=$fileName;bytesObserved=$observed;bytesStored=$stored;truncated=$truncated;drained=$drained;captureFailure=$captureFailure;privateRawFileUploaded=$false}
+        $texts+=$text
+    }
+    [IO.File]::WriteAllText((Assert-LabPath (Join-Path $results "$($Child.Phase)-core.log")),($texts -join "`n"),[Text.UTF8Encoding]::new($false))
+    Write-Json "$($Child.Phase)-child.json" $diagnostic
+    $Child.Logged=$exited -and $diagnostic.stdout.drained -and $diagnostic.stderr.drained
+    if(-not $diagnostic.stdout.drained -or -not $diagnostic.stderr.drained -or $diagnostic.stdout.captureFailure -or $diagnostic.stderr.captureFailure){throw 'Owned native output capture did not drain cleanly.'}
+}
 function Stop-PinnedChild($Child) {
     $process = $Child.Process
-    if (-not $process.HasExited) {
+    if ($null -ne $process -and -not $process.HasExited) {
         $identity = Get-CimInstance Win32_Process -Filter "ProcessId=$($process.Id)"
         if ($null -eq $identity -or $identity.ParentProcessId -ne $PID -or
             -not [string]::Equals($identity.ExecutablePath, $Child.Executable, [StringComparison]::OrdinalIgnoreCase) -or
             [Math]::Abs(($identity.CreationDate.ToUniversalTime() - $Child.Started).TotalSeconds) -gt 2 -or
             (Get-Sha $Child.Executable) -cne $pins.exeSha256) { throw 'Owned-child identity changed; termination refused.' }
-        $process.Kill($false)
+        $Child.LabTerminated=$true;$process.Kill($false)
         if (-not $process.WaitForExit(10000)) { throw 'Owned native child did not terminate.' }
     }
-    if (-not $Child.Logged -and $null -ne $Child.Stdout) {
-        if (-not $Child.Stdout.Wait(5000) -or -not $Child.Stderr.Wait(5000)) { throw 'Native log drain timeout.' }
-        $logText=$Child.Stdout.Result + "`n" + $Child.Stderr.Result
-        if(-not [string]::IsNullOrEmpty($Child.PrivateControllerSecret)){$logText=$logText.Replace($Child.PrivateControllerSecret,'<private-controller-token>')}
-        $logText=$logText.Replace($lab,'<owned-lab>')
-        [IO.File]::WriteAllText((Assert-LabPath (Join-Path $results "$($Child.Phase)-core.log")), $logText)
-    }
-    $Child.Logged = $true
+    if (-not $Child.Logged) { Save-ChildDiagnostics $Child }
+    if($null -eq $process -and $null -ne $Child.RestrictedLaunch -and -not $Child.RestrictedLaunch.FailureTerminationVerified){throw 'Exact suspended child cleanup is unverified.'}
 }
 function Invoke-NativeApi([int]$Port, [string]$Secret, [string]$Method, [string]$Resource, [string]$Body = '') {
     if ($Port -lt 1024 -or $Port -gt 65535 -or $Resource -cnotmatch '^/(?:version|configs(?:\?force=true)?|connections|proxies(?:/AP-BACKEND)?)$') { throw 'Fixture controller operation rejected.' }
@@ -780,11 +959,13 @@ function Invoke-NativeApi([int]$Port, [string]$Secret, [string]$Method, [string]
     } finally { $request.Dispose() }
 }
 function Wait-NativeReady($Child, [int]$Port, [string]$Secret) {
+    $Child.StartupStage='controller-readiness'
     Wait-Gate "$($Child.Phase) controller readiness" {
-        if ($Child.Process.HasExited) { throw 'Pinned child exited before controller readiness.' }
+        if ($Child.Process.HasExited) { $Child.StartupStage='controller-exited';Save-ChildDiagnostics $Child;throw "Pinned child $($Child.Phase) exited before controller readiness (exit $($Child.Diagnostic.exitCodeHex))." }
         try { $value = Invoke-NativeApi $Port $Secret GET '/version' | ConvertFrom-Json; return $value.version -ceq $pins.version }
         catch [Net.Http.HttpRequestException] { return $false } catch [Threading.Tasks.TaskCanceledException] { return $false }
     }
+    $Child.StartupStage='controller-ready'
 }
 function Read-CaptureGate([int]$Port, [string]$Secret) {
     $group = Invoke-NativeApi $Port $Secret GET '/proxies/AP-BACKEND' | ConvertFrom-Json
