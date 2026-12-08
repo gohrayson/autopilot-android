@@ -680,6 +680,8 @@ public sealed class RestrictedLaunchRecord {
 }
 public static class RestrictedBackend {
     [StructLayout(LayoutKind.Sequential)] struct SidAndAttributes { public IntPtr Sid; public uint Attributes; }
+    [StructLayout(LayoutKind.Sequential)] struct PrivilegeLuid { public uint Low; public int High; }
+    [StructLayout(LayoutKind.Sequential)] struct SinglePrivilegeState { public uint Count; public PrivilegeLuid Luid; public uint Attributes; }
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct Startup { public int cb; public string reserved, desktop, title; public int x, y, xSize, ySize, xChars, yChars, fill, flags; public short show, cbReserved; public IntPtr reserved2, input, output, error; }
     [StructLayout(LayoutKind.Sequential)] struct StartupEx { public Startup Startup; public IntPtr Attributes; }
     [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes { public int Length; public IntPtr Descriptor; [MarshalAs(UnmanagedType.Bool)] public bool Inherit; }
@@ -689,6 +691,8 @@ public static class RestrictedBackend {
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr token, int informationClass, IntPtr information, int size);
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessAsUserW(IntPtr token, string application, StringBuilder command, IntPtr processSecurity, IntPtr threadSecurity, bool inherit, uint flags, IntPtr environment, string directory, ref StartupEx startup, out ProcessInformation result);
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr information, int size, out int required);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool LookupPrivilegeValueW(string system, string name, out PrivilegeLuid luid);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref SinglePrivilegeState state, uint previousBytes, out SinglePrivilegeState previous, out uint required);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool CreatePipe(out IntPtr read, out IntPtr write, ref SecurityAttributes security, uint size);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
@@ -726,6 +730,71 @@ public static class RestrictedBackend {
     static readonly object desktopLock = new object();
     static OwnedDesktopState ownedDesktop;
     const uint StationAccess = 0x000f037f, DesktopAccess = 0x000f01ff;
+    static bool SameLuid(PrivilegeLuid first, PrivilegeLuid second) { return first.Low == second.Low && first.High == second.High; }
+    static uint PrivilegeAttributes(IntPtr token, PrivilegeLuid target, out bool assigned) {
+        int required; GetTokenInformation(token, 3, IntPtr.Zero, 0, out required);
+        if (required < 4 || required > 65536) throw new IOException("OWNED_DESKTOP_PRIVILEGE_QUERY_BOUND");
+        IntPtr values = Marshal.AllocHGlobal(required);
+        try {
+            if (!GetTokenInformation(token, 3, values, required, out required)) throw new IOException("OWNED_DESKTOP_PRIVILEGE_QUERY_" + Marshal.GetLastWin32Error());
+            int count = Marshal.ReadInt32(values);
+            if (count < 0 || count > 4096 || 4 + count * 12 > required) throw new IOException("OWNED_DESKTOP_PRIVILEGE_QUERY_LAYOUT");
+            for (int index = 0; index < count; index++) {
+                IntPtr item = IntPtr.Add(values, 4 + index * 12);
+                var luid = new PrivilegeLuid { Low = unchecked((uint)Marshal.ReadInt32(item)), High = Marshal.ReadInt32(item, 4) };
+                if (SameLuid(luid, target)) { assigned = true; return unchecked((uint)Marshal.ReadInt32(item, 8)); }
+            }
+            assigned = false; return 0;
+        } finally { Marshal.FreeHGlobal(values); }
+    }
+    sealed class ScopedSecurityPrivilege : IDisposable {
+        readonly IntPtr token;
+        readonly Dictionary<string, object> proof;
+        PrivilegeLuid luid;
+        SinglePrivilegeState previous;
+        uint originalAttributes;
+        bool baselineKnown, previousValid, adjustmentAttempted, disposed;
+        public ScopedSecurityPrivilege(IntPtr token, Dictionary<string, object> proof) {
+            this.token = token; this.proof = proof;
+            proof["securityPrivilegeEnabledForOwnedCreation"] = false; proof["securityPrivilegeRestored"] = false;
+            try {
+                // Lookup/enable only an existing privilege on this already-admin
+                // hosted parent token. No account policy, new grant, impersonation
+                // or child-token adjustment is performed.
+                if (!LookupPrivilegeValueW(null, "SeSecurityPrivilege", out luid)) throw new IOException("OWNED_DESKTOP_PRIVILEGE_LOOKUP_" + Marshal.GetLastWin32Error());
+                originalAttributes = PrivilegeAttributes(token, luid, out bool assigned);
+                if (!assigned) throw new IOException("OWNED_DESKTOP_PRIVILEGE_NOT_ASSIGNED");
+                baselineKnown = true;
+                var requested = new SinglePrivilegeState { Count = 1, Luid = luid, Attributes = 2 };
+                adjustmentAttempted = true;
+                bool adjusted = AdjustTokenPrivileges(token, false, ref requested, (uint)Marshal.SizeOf<SinglePrivilegeState>(), out previous, out uint bytes);
+                int code = Marshal.GetLastWin32Error();
+                previousValid = previous.Count == 0 || (previous.Count == 1 && SameLuid(previous.Luid, luid));
+                if (!adjusted || code != 0) throw new IOException("OWNED_DESKTOP_PRIVILEGE_ENABLE_" + code);
+                if (!previousValid || bytes > Marshal.SizeOf<SinglePrivilegeState>() || (previous.Count == 1 && previous.Attributes != originalAttributes)) throw new IOException("OWNED_DESKTOP_PRIVILEGE_PREVIOUS_STATE");
+                uint current = PrivilegeAttributes(token, luid, out assigned);
+                if (!assigned || (current & 2) == 0) throw new IOException("OWNED_DESKTOP_PRIVILEGE_ENABLE_UNVERIFIED");
+                proof["securityPrivilegeEnabledForOwnedCreation"] = true;
+            } catch { Dispose(); throw; }
+        }
+        public void Dispose() {
+            if (disposed) return;
+            disposed = true;
+            if (adjustmentAttempted && baselineKnown) {
+                // The exact prior state returned by AdjustTokenPrivileges is
+                // passed back unchanged, including an already-enabled baseline.
+                var restore = previousValid && previous.Count == 1 ? previous : new SinglePrivilegeState { Count = 1, Luid = luid, Attributes = originalAttributes };
+                bool restored = AdjustTokenPrivileges(token, false, ref restore, (uint)Marshal.SizeOf<SinglePrivilegeState>(), out SinglePrivilegeState ignored, out uint bytes);
+                int code = Marshal.GetLastWin32Error();
+                if (!restored || code != 0) throw new IOException("OWNED_DESKTOP_PRIVILEGE_RESTORE_" + code);
+            }
+            if (baselineKnown) {
+                uint current = PrivilegeAttributes(token, luid, out bool assigned);
+                if (!assigned || current != originalAttributes) throw new IOException("OWNED_DESKTOP_PRIVILEGE_RESTORE_UNVERIFIED");
+            }
+            proof["securityPrivilegeRestored"] = true;
+        }
+    }
     static string Digest(byte[] bytes) { using (var sha = System.Security.Cryptography.SHA256.Create()) return String.Concat(sha.ComputeHash(bytes).Select(item => item.ToString("x2"))); }
     static string UserSid(IntPtr token) {
         int size; GetTokenInformation(token, 1, IntPtr.Zero, 0, out size);
@@ -797,7 +866,8 @@ public static class RestrictedBackend {
             state.Proof["state"] = "creating"; state.Proof["currentUserSidSha256"] = Digest(Encoding.UTF8.GetBytes(sid));
             IntPtr parentStation = GetProcessWindowStation(), parentThread = GetThreadDesktop(GetCurrentThreadId()), stationSd = IntPtr.Zero, desktopSd = IntPtr.Zero;
             if (parentStation == IntPtr.Zero || parentThread == IntPtr.Zero) throw new IOException("OWNED_DESKTOP_PARENT_QUERY_" + Marshal.GetLastWin32Error());
-            try {
+            using (var privilege = new ScopedSecurityPrivilege(token, state.Proof)) {
+              try {
                 stationSd = ObjectDescriptor(sid, StationAccess); desktopSd = ObjectDescriptor(sid, DesktopAccess);
                 var security = new SecurityAttributes { Length = Marshal.SizeOf<SecurityAttributes>(), Descriptor = stationSd, Inherit = false };
                 // CWF_CREATE_ONLY refuses a pre-existing name; never edit WinSta0
@@ -810,7 +880,7 @@ public static class RestrictedBackend {
                 state.Desktop = CreateDesktopExW(state.DesktopName, IntPtr.Zero, IntPtr.Zero, 0, DesktopAccess, ref security, 512, IntPtr.Zero);
                 if (state.Desktop == IntPtr.Zero) throw new IOException("OWNED_DESKTOP_CREATE_" + Marshal.GetLastWin32Error());
                 state.Proof["desktop"] = VerifyObject(state.Desktop, state.DesktopName, sid, DesktopAccess, false);
-            } finally {
+              } finally {
                 try {
                     if (GetProcessWindowStation() != parentStation && !SetProcessWindowStation(parentStation)) throw new IOException("OWNED_STATION_PARENT_RESTORE_" + Marshal.GetLastWin32Error());
                     state.ParentStationRestored = GetProcessWindowStation() == parentStation;
@@ -821,6 +891,7 @@ public static class RestrictedBackend {
                     state.Proof["parentStationRestored"] = state.ParentStationRestored; state.Proof["parentThreadRestored"] = state.ParentThreadRestored;
                     if (stationSd != IntPtr.Zero) LocalFree(stationSd); if (desktopSd != IntPtr.Zero) LocalFree(desktopSd);
                 }
+              }
             }
             state.Proof["state"] = "ready"; state.Proof["ownedHandlesInherited"] = false; state.Proof["existingAclOrLabelModified"] = false;
             return state.StationName + "\\" + state.DesktopName;
@@ -952,7 +1023,10 @@ public static class RestrictedBackend {
                 IntPtr restrictions = Marshal.AllocHGlobal(4); bool hasRestrictions;
                 try { if (!GetTokenInformation(token, 21, restrictions, 4, out required)) throw new IOException("READ_TOKEN_RESTRICTIONS"); hasRestrictions = Marshal.ReadInt32(restrictions) != 0; }
                 finally { Marshal.FreeHGlobal(restrictions); }
-                return new Dictionary<string, object> { { "isAdministrator", admin }, { "integrityRid", rid }, { "tokenHasRestrictions", hasRestrictions }, { "isRestrictedMedium", hasRestrictions && !admin && rid <= 8192 } };
+                if (!LookupPrivilegeValueW(null, "SeSecurityPrivilege", out PrivilegeLuid securityLuid)) throw new IOException("READ_CHILD_SECURITY_PRIVILEGE_LOOKUP_" + Marshal.GetLastWin32Error());
+                uint securityAttributes = PrivilegeAttributes(token, securityLuid, out bool securityAssigned);
+                bool securityEnabled = securityAssigned && (securityAttributes & 2) != 0;
+                return new Dictionary<string, object> { { "isAdministrator", admin }, { "integrityRid", rid }, { "tokenHasRestrictions", hasRestrictions }, { "securityPrivilegeEnabled", securityEnabled }, { "isRestrictedMedium", hasRestrictions && !admin && rid <= 8192 && !securityEnabled } };
             } finally { Marshal.FreeHGlobal(data); }
         } finally { CloseHandle(token); }
     }
