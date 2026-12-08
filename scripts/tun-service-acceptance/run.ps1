@@ -94,7 +94,7 @@ function Select-ServiceFailureEvidence($Value){
   # metadata. Rebuild the exact whitelist; never upload its private runtime file.
   $allowed=@('schemaVersion','stage','code','recordedAtMs','exceptionChain','innerDepthLimitReached','messagesIncluded','captureExitCode')
   Need (@($Value.PSObject.Properties.Name|Where-Object {$_ -notin $allowed}).Count -eq 0) 'Service diagnostic fields invalid.'
-  Need (($Value.schemaVersion -is [int] -or $Value.schemaVersion -is [long]) -and $Value.schemaVersion -eq 1 -and $Value.stage -is [string] -and $Value.stage -cmatch '^capture-[a-z][a-z0-9-]{0,63}$' -and $Value.code -is [string] -and $Value.code -cmatch '^[A-Z][A-Z0-9_]{1,70}$' -and ($Value.recordedAtMs -is [int] -or $Value.recordedAtMs -is [long]) -and $Value.recordedAtMs -ge 1 -and $Value.recordedAtMs -le 9007199254740991L -and $Value.innerDepthLimitReached -is [bool] -and $Value.messagesIncluded -is [bool] -and -not $Value.messagesIncluded) 'Service diagnostic metadata invalid.'
+  Need (($Value.schemaVersion -is [int] -or $Value.schemaVersion -is [long]) -and $Value.schemaVersion -eq 1 -and $Value.stage -is [string] -and [Autopilot.Tun.TunFailureDiagnostic]::IsValidStage($Value.stage) -and $Value.code -is [string] -and $Value.code -cmatch '^[A-Z][A-Z0-9_]{1,70}$' -and ($Value.recordedAtMs -is [int] -or $Value.recordedAtMs -is [long]) -and $Value.recordedAtMs -ge 1 -and $Value.recordedAtMs -le 9007199254740991L -and $Value.innerDepthLimitReached -is [bool] -and $Value.messagesIncluded -is [bool] -and -not $Value.messagesIncluded) 'Service diagnostic metadata invalid.'
   $frames=@($Value.exceptionChain);Need ($frames.Count -ge 1 -and $frames.Count -le 6) 'Service diagnostic depth invalid.';$safeFrames=@();$lastCode='TUN_SERVICE_OPERATION_FAILED'
   for($index=0;$index -lt $frames.Count;$index++){
     $frame=$frames[$index];$allowed=@('depth','type','hResult','hResultHex','code','nativeErrorCode','socketErrorCode','webStatus','httpStatusCode')
@@ -117,6 +117,9 @@ function Save-ServiceFailureEvidence {
   $acl=Get-Acl -LiteralPath $path;Need ($acl.AreAccessRulesProtected -and $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cin @('S-1-5-18','S-1-5-32-544')) 'Service failure file owner invalid.'
   foreach($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){Need ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -cin @('S-1-5-18','S-1-5-32-544')) 'Service failure file ACL invalid.'}
   $stream=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read);try{Need ($stream.Length -gt 0 -and $stream.Length -le 16384) 'Service failure file bound invalid.';$reader=[IO.StreamReader]::new($stream,[Text.UTF8Encoding]::new($false,$true),$false,1024,$true);try{$value=$reader.ReadToEnd()|ConvertFrom-Json}finally{$reader.Dispose()}}finally{$stream.Dispose()}
+  # Validate the stage with the same catalog as the actual production service.
+  # Loading this pinned assembly never executes its service entrypoint.
+  $image=Join-Path $protectedRoot 'AutopilotTunService.exe';Need ((Get-Sha $image) -ceq $manifest.serviceHash) 'Diagnostic stage catalog assembly hash differs.';$null=[Reflection.Assembly]::LoadFrom($image)
   $receipt.serviceFailureDiagnostic=Select-ServiceFailureEvidence $value
 }
 function Case([string]$Name,[scriptblock]$Work){$script:acceptanceStage=$Name;$proof=& $Work;$receipt.cases+=([ordered]@{name=$Name;status='PASS';proof=$proof});return $proof}

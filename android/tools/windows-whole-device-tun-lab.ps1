@@ -737,6 +737,46 @@ public sealed class WholeDeviceFixture : IDisposable {
         Stream stream = client.GetStream(); stream.Write(new byte[] { 5, 1, 0 }); if (!Read(stream, 2).SequenceEqual(new byte[] { 5, 0 })) throw new IOException("SOCKS_ATTEMPT_AUTH");
         byte[] ip = IPAddress.Parse(address).GetAddressBytes(); byte type = (byte)(ip.Length == 4 ? 1 : 4); stream.Write(new byte[] { 5, 1, 0, type }.Concat(ip).Concat(new byte[] { (byte)(destinationPort >> 8), (byte)destinationPort }).ToArray()); return client;
     }
+    static async Task<byte[]> ReadSocksReplyPart(Stream stream, int length, CancellationToken token) {
+        var buffer = new byte[length]; int at = 0;
+        while (at < length) {
+            int count = await stream.ReadAsync(buffer.AsMemory(at, length - at), token);
+            if (count == 0) throw new IOException("SOCKS_CONNECT_REPLY_EOF");
+            at += count;
+        }
+        return buffer;
+    }
+    public static Dictionary<string, object> ReadSocksConnectCompletion(Stream stream, int milliseconds) {
+        return ReadSocksConnectCompletionAsync(stream, milliseconds).GetAwaiter().GetResult();
+    }
+    static async Task<Dictionary<string, object>> ReadSocksConnectCompletionAsync(Stream stream, int milliseconds) {
+        if (stream == null || !stream.CanRead || milliseconds < 100 || milliseconds > 10000) throw new ArgumentException("SOCKS_CONNECT_COMPLETION_ARGUMENT");
+        using var deadline = new CancellationTokenSource(milliseconds);
+        byte[] header = await ReadSocksReplyPart(stream, 4, deadline.Token);
+        if (header[0] != 5 || header[1] > 8 || header[2] != 0) throw new IOException("SOCKS_CONNECT_REPLY_HEADER");
+        int addressBytes, frameBytes = 4;
+        if (header[3] == 1) addressBytes = 4;
+        else if (header[3] == 4) addressBytes = 16;
+        else if (header[3] == 3) {
+            byte[] size = await ReadSocksReplyPart(stream, 1, deadline.Token); frameBytes++;
+            addressBytes = size[0]; if (addressBytes == 0) throw new IOException("SOCKS_CONNECT_REPLY_DOMAIN");
+        } else throw new IOException("SOCKS_CONNECT_REPLY_ATYP");
+        await ReadSocksReplyPart(stream, addressBytes + 2, deadline.Token);
+        frameBytes += addressBytes + 2;
+        string outcome; int payloadCount = 0;
+        try {
+            // CONNECT success may be optimistic: only a subsequent payload read
+            // can wait for this intentionally unreachable upstream to finish.
+            var payload = new byte[1]; payloadCount = await stream.ReadAsync(payload.AsMemory(), deadline.Token);
+            outcome = "eof-after-complete-connect-reply";
+        } catch (OperationCanceledException) when (deadline.IsCancellationRequested) {
+            outcome = "payload-deadline-after-complete-connect-reply";
+        } catch (IOException) {
+            outcome = "payload-io-failure-after-complete-connect-reply";
+        }
+        if (payloadCount != 0) throw new InvalidDataException("SOCKS_UNEXPECTED_TARGET_PAYLOAD");
+        return new Dictionary<string, object> {{"connectReplyParsed", true}, {"connectReplyBytes", frameBytes}, {"connectReplyCode", (int)header[1]}, {"connectReplyAddressType", (int)header[3]}, {"payloadReadOutcome", outcome}, {"payloadBytesObserved", 0}, {"completionDeadlineMilliseconds", milliseconds}, {"directDialSuccessClaimed", false}};
+    }
     public void Dispose() { cancel.Cancel(); echo.Stop(); socks.Stop(); doh.Stop(); foreach (var item in sockets) try { item.Dispose(); } catch { } bool finished; try { finished = Task.WaitAll(tasks.ToArray(), 15000); } catch (AggregateException error) { if (error.InnerExceptions.Any(item => !(item is OperationCanceledException) && !(item is ObjectDisposedException))) throw; finished = true; } cancel.Dispose(); if (!finished) throw new TimeoutException("FIXTURE_TASK_CLEANUP"); }
 }
 
@@ -1749,9 +1789,7 @@ function Probe-BackendLoopExemption([int]$CapturePort,[string]$CaptureSecret,[st
         # constructs TCPTracker only after a successful outbound dial. Allow
         # its bounded failure to finish, then verify its positive rule warning
         # from the owned capture stdout after that capture has stopped.
-        $attempt.ReceiveTimeout=8000;$reply=[byte[]]::new(2)
-        try{$evidence['attemptReplyBytes']=$attempt.GetStream().Read($reply,0,$reply.Length);$evidence['attemptReadOutcome']='returned'}
-        catch [IO.IOException] {$evidence['attemptReplyBytes']=0;$evidence['attemptReadOutcome']='bounded-io-failure'}
+        $evidence['socksConnectCompletion']=[WholeDeviceFixture]::ReadSocksConnectCompletion($attempt.GetStream(),8000)
         $evidence.attemptEnded=[DateTimeOffset]::UtcNow.ToString('o')
         return $evidence
     }finally{if($null -ne $attempt){$attempt.Dispose()};Stop-PinnedChild $backend.Child}

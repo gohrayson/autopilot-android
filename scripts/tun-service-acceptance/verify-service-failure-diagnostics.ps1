@@ -29,6 +29,7 @@ try{
   Test 'deep-chain-bound-is-explicit' {$exception=[InvalidOperationException]::new('private inner');1..8|ForEach-Object{$exception=[InvalidOperationException]::new('private outer',$exception)};$safe=Select-ServiceFailureEvidence (Value $exception);Need ($safe.exceptionChain.Count -eq 6 -and $safe.innerDepthLimitReached) 'CHAIN_NOT_BOUNDED'}
   Test 'owned-capture-signed-exit-code-is-retained' {$safe=Select-ServiceFailureEvidence (Value ([IO.IOException]::new('CAPTURE_NOT_READY')) 'capture-ready' -1073741502);Need ($safe.captureExitCode -eq -1073741502) 'SIGNED_EXIT_CODE_LOST'}
   Test 'producer-rejects-noncanonical-stage' {Reject {Value ([Exception]::new('private')) 'C:\private\stage'}}
+  Test 'receiver-uses-production-catalog-to-reject-unknown-stage' {$value=Value ([Exception]::new('private'));$value.stage='capture-unknown-future-stage';Reject {Select-ServiceFailureEvidence $value}}
   Test 'receiver-rejects-raw-extra-message' {$value=Value ([Exception]::new('private'));$value.exceptionChain[0]|Add-Member NoteProperty message 'private-secret';Reject {Select-ServiceFailureEvidence $value}}
   Test 'receiver-rejects-forged-hresult-encoding' {$value=Value ([Exception]::new('private'));$value.exceptionChain[0].hResultHex='0x00000000';Reject {Select-ServiceFailureEvidence $value}}
   Test 'receiver-rejects-boolean-numeric-fields' {$value=Value ([Exception]::new('private'));$value.recordedAtMs=$true;Reject {Select-ServiceFailureEvidence $value}}

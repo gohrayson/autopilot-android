@@ -69,6 +69,7 @@ namespace Autopilot.Tun {
     [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct StartupInfo {public int cb;public string reserved,desktop,title;public uint x,y,xSize,ySize,xCount,yCount,fill,flags;public ushort show,reservedCount;public IntPtr reservedBytes,input,output,error;}
     [StructLayout(LayoutKind.Sequential)] struct ProcessInformation {public IntPtr process,thread;public uint pid,tid;}
     [DllImport("kernel32.dll",SetLastError=true,CharSet=CharSet.Unicode)] static extern bool CreateProcess(string app,StringBuilder command,IntPtr processSecurity,IntPtr threadSecurity,bool inherit,uint flags,IntPtr environment,string directory,ref StartupInfo startup,out ProcessInformation information);
+    [DllImport("kernel32.dll",EntryPoint="QueryFullProcessImageNameW",ExactSpelling=true,SetLastError=true,CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr process,uint flags,StringBuilder image,ref uint characters);
     [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr process,int kind,out BasicProcess info,int size,out int length);
     [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
     [DllImport("advapi32.dll",SetLastError=true)] static extern bool GetTokenInformation(IntPtr token,int kind,IntPtr data,int size,out int needed);
@@ -166,8 +167,12 @@ namespace Autopilot.Tun {
     }
     public static ProcessPin Process(int pid) {
       if(pid<1)throw new IOException("PROCESS_ID");Process process=null;
-      try{process=System.Diagnostics.Process.GetProcessById(pid);if(process.HasExited)throw new IOException("PROCESS_EXITED");return new ProcessPin(process,Full(process.MainModule.FileName),ProcessSid(process));}catch{if(process!=null)process.Dispose();throw;}
+      try{process=System.Diagnostics.Process.GetProcessById(pid);if(process.HasExited)throw new IOException("PROCESS_EXITED");return new ProcessPin(process,ProcessImage(process),ProcessSid(process));}catch{if(process!=null)process.Dispose();throw;}
     }
+    // A CREATE_SUSPENDED child's loader module list is not initialized yet.
+    // Query the image through its retained kernel handle, never MainModule/PEB.
+    static string ProcessImage(Process process){var image=new StringBuilder(2049);uint characters=2049;if(!QueryFullProcessImageName(process.Handle,0,image,ref characters))throw NativeFailure("PROCESS_IMAGE_UNAVAILABLE");return ValidateProcessImage(image.ToString(),characters);}
+    internal static string ValidateProcessImage(string image,uint characters){if(image==null||characters<3||characters>2048||image.Length!=characters)throw new IOException("PROCESS_IMAGE_INVALID");return Full(image);}
     public static int ParentPid(Process process) {BasicProcess info;int length;if(NtQueryInformationProcess(process.Handle,0,out info,Marshal.SizeOf(typeof(BasicProcess)),out length)!=0)throw new IOException("PARENT_QUERY_FAILED");long value=info.Parent.ToInt64();if(value<1||value>Int32.MaxValue)throw new IOException("PARENT_QUERY_FAILED");return (int)value;}
     public static void MatchProcess(ProcessPin process,int pid,string ticks,string image,string sid) {long birth;if(!Int64.TryParse(ticks,NumberStyles.None,CultureInfo.InvariantCulture,out birth)||!process.Alive||process.Pid!=pid||process.Ticks!=birth||!SamePath(process.Image,image)||process.Sid!=sid)throw new IOException("PROCESS_IDENTITY_CHANGED");}
     public static List<TcpOwner> Listeners() {

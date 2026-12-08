@@ -74,8 +74,9 @@ namespace Autopilot.Tun {
   // controller paths/secrets, exception messages, stacks or arbitrary labels.
   public static class TunFailureDiagnostic {
     static readonly string[] Stages={"capture-authorize","capture-baseline","capture-identity","capture-policy","capture-directory","capture-profile","capture-geo","capture-authority","capture-journal","capture-spawn","capture-ready","capture-enable","capture-watch","capture-commit"};
+    public static bool IsValidStage(string stage){return Stages.Contains(stage,StringComparer.Ordinal);}
     public static Dictionary<string,object> Build(string stage,Exception error,long recordedAtMs,int? captureExitCode){
-      if(!Stages.Contains(stage,StringComparer.Ordinal)||error==null||recordedAtMs<1||recordedAtMs>9007199254740991L)throw new IOException("FAILURE_DIAGNOSTIC_INPUT");
+      if(!IsValidStage(stage)||error==null||recordedAtMs<1||recordedAtMs>9007199254740991L)throw new IOException("FAILURE_DIAGNOSTIC_INPUT");
       var frames=new List<object>();string code="TUN_SERVICE_OPERATION_FAILED";int depth=0;
       for(;error!=null&&depth<6;depth++,error=error.InnerException){
         string type=error.GetType().FullName;if(type==null||!System.Text.RegularExpressions.Regex.IsMatch(type,"^[A-Za-z][A-Za-z0-9_.+`]{0,159}$"))type="System.Exception";
