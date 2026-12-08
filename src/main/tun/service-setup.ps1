@@ -1,6 +1,65 @@
 param([Parameter(Mandatory=$true)][string]$ConfigBase64)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
+function Assert-SetupOsPath([string]$path,[bool]$directory){
+  # This bootstrap cannot use cmdlets from a not-yet-trusted module. Anchor OS
+  # files to the native SystemDirectory, inspect every descendant with .NET,
+  # and reject reparse points or write access granted outside OS authorities.
+  $system=[Environment]::SystemDirectory;$windows=[IO.Directory]::GetParent($system).FullName
+  $full=[IO.Path]::GetFullPath($path).TrimEnd('\')
+  if($full -ine $path.TrimEnd('\') -or ($full -ine $windows -and !$full.StartsWith($windows+'\',[StringComparison]::OrdinalIgnoreCase))){throw 'SETUP_OS_PATH'}
+  $drive=[IO.DirectoryInfo]::new([IO.Path]::GetPathRoot($full));if($drive.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'SETUP_OS_REPARSE'}
+  $allowed=@('S-1-5-32-544','S-1-5-18','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+  $writes=[Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Delete -bor [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership
+  $cursor=$windows;$relative=$full.Substring($windows.Length).TrimStart('\');$parts=@();if($relative){$parts=$relative.Split('\')}
+  for($i=-1;$i -lt $parts.Count;$i++){
+    if($i -ge 0){$cursor=[IO.Path]::Combine($cursor,$parts[$i])}
+    $isDirectory=($i -lt $parts.Count-1 -or $directory)
+    if($isDirectory){$item=[IO.DirectoryInfo]::new($cursor)}else{$item=[IO.FileInfo]::new($cursor)}
+    if(!$item.Exists -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'SETUP_OS_REPARSE'}
+    $acl=$item.GetAccessControl();if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $allowed){throw 'SETUP_OS_OWNER'}
+    foreach($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){if($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and !($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and $rule.IdentityReference.Value -notin $allowed -and ($rule.FileSystemRights -band $writes)){throw 'SETUP_OS_WRITABLE'}}
+  }
+}
+function Get-SetupModuleCatalog {
+  return @(
+    @{name='Microsoft.PowerShell.Core';commands=@('Where-Object')},
+    @{name='Microsoft.PowerShell.Utility';commands=@('Add-Type','ConvertFrom-Json','ConvertTo-Json','New-Object')},
+    @{name='Microsoft.PowerShell.Management';commands=@('Get-Item','Get-Process','Get-Service','Join-Path','New-Service','Set-Service','Split-Path','Start-Service','Stop-Service','Test-Path')},
+    @{name='CimCmdlets';commands=@('Get-CimInstance','Invoke-CimMethod')}
+  )
+}
+function Initialize-TrustedSetupModules {
+  if(![Environment]::Is64BitProcess){throw 'SETUP_X64_REQUIRED'}
+  $system=[Environment]::SystemDirectory;$windows=[IO.Directory]::GetParent($system).FullName
+  $root=[IO.Path]::Combine($system,'WindowsPowerShell\v1.0\Modules')
+  # Only this setup process/runspace changes. No machine/user environment,
+  # execution policy, module installation, or original caller state is changed.
+  $env:PSModulePath=$root;$script:PSModuleAutoLoadingPreference='None'
+  Assert-SetupOsPath $root $true
+  foreach($entry in (Get-SetupModuleCatalog)){
+    # Core is the already-loaded engine snap-in, not a discoverable module.
+    if($entry.name -cne 'Microsoft.PowerShell.Core'){
+      $manifest=[IO.Path]::Combine($root,$entry.name+'\'+$entry.name+'.psd1')
+      Assert-SetupOsPath $manifest $false
+      Microsoft.PowerShell.Core\Import-Module -Name $manifest -ErrorAction Stop
+    }
+    foreach($name in $entry.commands){
+      $command=Microsoft.PowerShell.Core\Get-Command -Name $name -ErrorAction Stop
+      if($command.CommandType -ne [Management.Automation.CommandTypes]::Cmdlet -or $command.ModuleName -cne $entry.name -or $null -eq $command.ImplementingType){throw 'SETUP_OS_COMMAND_PROVIDER'}
+      # CimCmdlets legitimately reports its GAC DLL as Module.Path; neither
+      # manifest nor assembly is allowed to resolve to an ambient user module.
+      $files=@($command.ImplementingType.Assembly.Location)
+      if($entry.name -cne 'Microsoft.PowerShell.Core'){if($null -eq $command.Module){throw 'SETUP_OS_COMMAND_PROVIDER'};$files+=$command.Module.Path}
+      foreach($file in $files){
+        $gac=[IO.Path]::Combine($windows,'Microsoft.NET\assembly\GAC_MSIL')
+        if(!$file.StartsWith($root+'\',[StringComparison]::OrdinalIgnoreCase) -and !$file.StartsWith($gac+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'SETUP_OS_MODULE_LOCATION'}
+        Assert-SetupOsPath $file $false
+      }
+    }
+  }
+}
+Initialize-TrustedSetupModules
 $cfg=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($ConfigBase64)) | ConvertFrom-Json
 $receipt=$null;$setupLock=$null;$stage='bootstrap';$pins=New-Object 'Collections.Generic.List[IDisposable]'
 Add-Type -TypeDefinition @'
@@ -88,7 +147,7 @@ try {
   $manifest=[Text.Encoding]::UTF8.GetString($manifestBytes)|ConvertFrom-Json
   if($manifest.protocolVersion -ne 1 -or $manifest.serviceVersion -cne '1.0.0' -or $manifest.serviceFile -cne 'AutopilotTunService.exe' -or $manifest.clientFile -cne 'AutopilotTunClient.exe' -or $manifest.nativeHash -cne 'b5c5fe6acefc43e5fdd057ad7a3640e746c638ea0f659ca014b4c9996067ebbf' -or $manifest.nativeSize -ne 60469248){throw 'SETUP_MANIFEST_IDENTITY'}
   $stage='service-assembly';$serviceSource=Join-Path $assetRoot $manifest.serviceFile;Trusted-Installed $serviceSource $false
-  if((Get-FileHash -LiteralPath $serviceSource -Algorithm SHA256).Hash.ToLowerInvariant() -cne $manifest.serviceHash){throw 'SETUP_SERVICE_HASH'}
+  if((Hash-Bytes ([IO.File]::ReadAllBytes($serviceSource))) -cne $manifest.serviceHash){throw 'SETUP_SERVICE_HASH'}
   [void][Reflection.Assembly]::LoadFrom($serviceSource)
   $payloads=@(
     @{source=$serviceSource;target='AutopilotTunService.exe';hash=$manifest.serviceHash},

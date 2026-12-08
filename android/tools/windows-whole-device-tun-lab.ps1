@@ -1344,7 +1344,7 @@ $receipt = [ordered]@{
     startedAt = [DateTime]::UtcNow.ToString('o'); nativePins = $pins
     defaultRouteCoverage = $false; systemResolverCoverage = $false; productionServiceCoverage = $false
     realProviderCoverage = $false; rebootCoverage = $false; hostNicDnsWritten = $false
-    stages = @(); children = @(); cleanup = @(); errors = @(); certificate = $null; ownedDesktopCleanup = $null
+    stages = @(); children = @(); cleanup = @(); errors = @(); controllerErrors = @(); captureProfileCopies = @(); certificate = $null; ownedDesktopCleanup = $null
 }
 $ownedChildren = [Collections.Generic.List[object]]::new()
 $ownedAdapters = [Collections.Generic.List[object]]::new()
@@ -1514,7 +1514,38 @@ function Invoke-NativeApi([int]$Port, [string]$Secret, [string]$Method, [string]
         $request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $Secret)
         if ($Body) { $request.Content = [Net.Http.StringContent]::new($Body, [Text.Encoding]::UTF8, 'application/json') }
         $response = $api.SendAsync($request).GetAwaiter().GetResult()
-        try { $null = $response.EnsureSuccessStatusCode(); $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult(); if ($text.Length -gt 2MB) { throw 'Controller response bound exceeded.' }; return $text }
+        try {
+            if (-not $response.IsSuccessStatusCode -and $receipt.controllerErrors.Count -lt 4) {
+                # Keep the native reason for a rejected operation, without any
+                # request payload, private controller token or owned absolute path.
+                $buffer=[byte[]]::new(4097);$length=0
+                $errorStream=$response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                try {
+                    while($length -lt $buffer.Length){$read=$errorStream.Read($buffer,$length,$buffer.Length-$length);if($read -eq 0){break};$length+=$read}
+                } finally {$errorStream.Dispose()}
+                $truncated=$length -gt 4096
+                $errorBody=[Text.Encoding]::UTF8.GetString($buffer,0,[Math]::Min($length,4096))
+                $privateValues=@($Secret)+@($ownedChildren | ForEach-Object PrivateControllerSecret)+@($(if($null -ne $fixture){$fixture.Marker}else{$null}))
+                foreach($privateValue in $privateValues){
+                    if(-not [string]::IsNullOrEmpty($privateValue)){
+                        $errorBody=$errorBody.Replace($privateValue,'<private-fixture-token>')
+                        if($truncated){for($prefixLength=$privateValue.Length-1;$prefixLength -ge 1;$prefixLength--){if($errorBody.EndsWith($privateValue.Substring(0,$prefixLength),[StringComparison]::Ordinal)){$errorBody=$errorBody.Substring(0,$errorBody.Length-$prefixLength)+'<truncated-private-token>';break}}}
+                    }
+                }
+                # JSON errors escape Windows separators; redact both forms.
+                $errorBody=$errorBody.Replace($lab.Replace('\','\\'),'<owned-lab>').Replace($lab,'<owned-lab>')
+                $redactedBytes=[Text.Encoding]::UTF8.GetBytes($errorBody)
+                if($redactedBytes.Length -gt 4096){
+                    $errorBody=[Text.Encoding]::UTF8.GetString($redactedBytes,0,4096);$truncated=$true
+                    while([Text.Encoding]::UTF8.GetByteCount($errorBody) -gt 4096){$errorBody=$errorBody.Substring(0,$errorBody.Length-1)}
+                }
+                $receipt.controllerErrors+=[ordered]@{method=$Method;resource=$Resource;status=[int]$response.StatusCode;body=$errorBody;bodyByteLimit=4096;truncated=$truncated;privateValuesRedacted=$true;requestPayloadStored=$false}
+            }
+            $null = $response.EnsureSuccessStatusCode()
+            $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            if ($text.Length -gt 2MB) { throw 'Controller response bound exceeded.' }
+            return $text
+        }
         finally { $response.Dispose() }
     } finally { $request.Dispose() }
 }
@@ -1606,6 +1637,25 @@ function Build-CaptureProfile([string]$Label, [string]$DeviceName, [int]$Control
         $generated.'proxy-groups'[0].proxies.Count -ne 2 -or $generated.'proxy-groups'[0].proxies[0] -cne 'REJECT' -or $generated.'proxy-groups'[0].proxies[1] -cne 'AP-BACKEND-SOCKET' -or $generated.profile.'store-selected' -ne $false -or
         $generated.dns.nameserver.Count -ne 1 -or $generated.dns.nameserver[0] -cne 'https://1.1.1.1/dns-query#AP-BACKEND') { throw 'Generated whole-device profile contract differs.' }
     return $output
+}
+function Copy-CaptureReloadProfile([string]$Profile, [string]$CaptureHome, [string]$Label) {
+    if($Label -cnotmatch '^[a-z0-9][a-z0-9-]{0,39}$'){throw 'Capture reload label rejected.'}
+    $source=Assert-LabPath $Profile;$home=Assert-LabPath $CaptureHome
+    $expectedSource=[IO.Path]::GetFullPath((Join-Path $lab "$Label-config.json"))
+    if(-not [string]::Equals($source,$expectedSource,[StringComparison]::OrdinalIgnoreCase) -or
+        -not [string]::Equals([IO.Path]::GetDirectoryName($home),$lab,[StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetFileName($home) -cnotin @('capture-stop','capture-capture-crash','capture-backend-crash')){throw 'Capture reload source/home ownership rejected.'}
+    $sourceItem=Get-Item -LiteralPath $source;$homeItem=Get-Item -LiteralPath $home
+    if($sourceItem.PSIsContainer -or $sourceItem.Length -gt 1MB -or -not $homeItem.PSIsContainer){throw 'Capture reload requires a bounded compiler output and an owned capture home.'}
+    $target=Assert-LabPath (Join-Path $home "$Label-config.json")
+    if(-not $target.StartsWith($home+'\',[StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $target)){throw 'Capture reload destination is not fresh inside its owned home.'}
+    $sourceSha=Get-Sha $source
+    # The native explicit-path reload deliberately accepts only paths beneath
+    # its own -d home. Keep that boundary; copy identical compiler bytes there.
+    [IO.File]::Copy($source,$target,$false)
+    if((Get-Sha $target) -cne $sourceSha -or (Get-Sha $source) -cne $sourceSha){throw 'Capture reload compiler bytes changed during the owned copy.'}
+    $receipt.captureProfileCopies+=[ordered]@{label=$Label;sha256=$sourceSha;insideCaptureHome=$true;compilerBytesUnchanged=$true;safePathOverrideUsed=$false;payloadReloadUsed=$false}
+    return $target
 }
 function Observe-Driver($Adapter, [string]$Phase) {
     $proof = $null; $timer = [Diagnostics.Stopwatch]::StartNew(); $observation = [ordered]@{phase=$Phase;status='FAILED';attempts=@()}
@@ -1800,7 +1850,8 @@ public static class FixtureProfileMain {
             $streamBefore=$stream.RoundTrips
             foreach($newPort in @(7893,[WholeDeviceFixture]::FreeTcpPort())){
                 $next=New-Backend "port-$newPort" $newPort
-                $before=$stream.RoundTrips;$reload=Build-CaptureProfile "port-$newPort" $device $controller $secret $newPort
+                $before=$stream.RoundTrips;$compiledReload=Build-CaptureProfile "port-$newPort" $device $controller $secret $newPort
+                $reload=Copy-CaptureReloadProfile $compiledReload $directory "port-$newPort"
                 $closed=Set-CaptureGate $controller $secret 'REJECT'
                 $null=Invoke-NativeApi $controller $secret PUT '/configs?force=true' (@{path=$reload}|ConvertTo-Json -Compress)
                 $activated=Open-VerifiedCaptureGate $controller $secret $next
@@ -1819,7 +1870,8 @@ public static class FixtureProfileMain {
             # This models the approved encrypted bootstrap without hosts/UDP53;
             # its resolver is loopback, so external-provider behavior is unproven.
             $cold=New-Backend 'cold-hostname' ([WholeDeviceFixture]::FreeTcpPort()) 'named-fixture'
-            $coldProfile=Build-CaptureProfile 'cold-hostname' $device $controller $secret $cold.Port
+            $compiledColdProfile=Build-CaptureProfile 'cold-hostname' $device $controller $secret $cold.Port
+            $coldProfile=Copy-CaptureReloadProfile $compiledColdProfile $directory 'cold-hostname'
             $coldClosed=Set-CaptureGate $controller $secret 'REJECT'
             $null=Invoke-NativeApi $controller $secret PUT '/configs?force=true' (@{path=$coldProfile}|ConvertTo-Json -Compress)
             $coldActivation=Open-VerifiedCaptureGate $controller $secret $cold
