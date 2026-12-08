@@ -1,0 +1,11 @@
+<resources>
+    <item name="nav_connection" type="id"/><item name="nav_nodes" type="id"/>
+    <item name="nav_routing" type="id"/><item name="nav_protection" type="id"/>
+    <item name="nav_accounts" type="id"/><item name="nav_settings" type="id"/>
+    <item name="view_connection" type="id"/><item name="view_nodes" type="id"/>
+    <item name="view_routing" type="id"/><item name="view_protection" type="id"/>
+    <item name="view_accounts" type="id"/><item name="view_settings" type="id"/>
+    <item name="dashboard_title" type="id"/><item name="dashboard_route_status" type="id"/>
+    <item name="traffic_history" type="id"/><item name="protection_status" type="id"/>
+    <item name="route_inspector_action" type="id"/>
+</resources>

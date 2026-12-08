@@ -27,6 +27,9 @@ public final class MainActivity extends Activity {
     private static final int DISABLED_BUTTON_BACKGROUND=0xff152536, DISABLED_BUTTON_TEXT=0xff6f8299, SECONDARY_BUTTON_BACKGROUND=0xff142d45;
     private AutopilotApp app;
     private LinearLayout content, nodeList;
+    private NativeDashboardLayout dashboard;
+    private TrafficHistoryView trafficChart;
+    private TextView protectionStatus;
     private TextView phase, selected, detail, connectionHealth, countries, oneStatus, v1Status, octoStatus, importStatus, routingStatus, nodeSummary, error, updateSummary;
     private Switch globalMode;
     private AlertDialog updateDialog;
@@ -47,26 +50,23 @@ public final class MainActivity extends Activity {
         super.onCreate(state); app=(AutopilotApp)getApplication();
         getWindow().setStatusBarColor(BACKGROUND);getWindow().setNavigationBarColor(BACKGROUND);
         getWindow().getDecorView().setSystemUiVisibility(getWindow().getDecorView().getSystemUiVisibility()&~(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR));
-        ScrollView scroll=new ScrollView(this); scroll.setFillViewport(true); scroll.setBackgroundColor(BACKGROUND);
-        content=column(); content.setPadding(dp(18),dp(12),dp(18),dp(28)); scroll.addView(content);
-        if(Build.VERSION.SDK_INT>=30)scroll.setOnApplyWindowInsetsListener((view,insets)->{
+        dashboard=new NativeDashboardLayout(this);
+        if(Build.VERSION.SDK_INT>=30)dashboard.setOnApplyWindowInsetsListener((view,insets)->{
             android.graphics.Insets i=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
             view.setPadding(i.left,i.top,i.right,i.bottom); return insets;
         });
         // API 26-29 use the legacy inset API; they do not enforce edge-to-edge.
-        if(Build.VERSION.SDK_INT<30)scroll.setOnApplyWindowInsetsListener((v,i)->i);
-        setContentView(scroll);
-        LinearLayout header=row();
-        TextView title=text("Autopilot",30,INK); title.setTypeface(null,Typeface.BOLD); header.addView(title,new LinearLayout.LayoutParams(0,-2,1));
-        Button menu=button("•••",false); menu.setContentDescription("More options"); menu.setOnClickListener(v->menu(menu)); header.addView(menu); content.addView(header);
-        addText(content,"CONNECTION CONTROL",11,CYAN);
-        addText(content,"Your VPN, on autopilot",15,MUTED);
+        if(Build.VERSION.SDK_INT<30)dashboard.setOnApplyWindowInsetsListener((v,i)->i);
+        setContentView(dashboard);
+        Button menu=dashboard.menuAnchor();menu.setOnClickListener(v->menu(menu));
+        content=dashboard.pane(NativeDashboardLayout.Destination.CONNECTION);
 
         LinearLayout status=card(); phase=addText(status,"Ready to start",14,BLUE); selected=addText(status,"Connect an account",25,INK); selected.setTypeface(null,Typeface.BOLD);
-        detail=addText(status,"Sign in below or import a configuration.",14,MUTED);
+        detail=addText(status,"Open Accounts to sign in or import a configuration.",14,MUTED);
         connectionHealth=addText(status,"",13,MUTED);connectionHealth.setVisibility(View.GONE);
         error=addText(status,"",14,RED);
         connect=button("Start VPN",true); connect.setOnClickListener(v->toggleVpn()); status.addView(connect,full());
+        Button accountsShortcut=button("Accounts & imported configurations",false);accountsShortcut.setOnClickListener(v->dashboard.choose(NativeDashboardLayout.Destination.ACCOUNTS,true));status.addView(accountsShortcut,full());
         LinearLayout actions=row(); auto=button("Resume Auto",false); auto.setOnClickListener(v->{if(app.engine!=null){if(app.settings().optBoolean("paused")||app.state().optBoolean("pinned"))app.engine.resumeAuto();else app.engine.pauseAuto();}}); actions.addView(auto,new LinearLayout.LayoutParams(0,-2,1));
         retest=button("Re-test",false); retest.setOnClickListener(v->{if(app.engine!=null)app.engine.retest();}); actions.addView(retest,new LinearLayout.LayoutParams(0,-2,1));status.addView(actions);content.addView(status);
 
@@ -76,19 +76,32 @@ public final class MainActivity extends Activity {
         refreshExit=button("Check exit location",false);refreshExit.setOnClickListener(v->{if(app.engine!=null)app.engine.refreshExitLocation();});network.addView(refreshExit,full());
         trafficRates=addText(network,"↓ — /s    ↑ — /s",20,INK);trafficRates.setTypeface(Typeface.MONOSPACE,Typeface.BOLD);
         trafficSession=addText(network,"This VPN session: —",13,MUTED);trafficTotal=addText(network,"Recorded total: —",13,MUTED);
+        trafficChart=new TrafficHistoryView(this,app.trafficHistory);trafficChart.setId(R.id.traffic_history);network.addView(trafficChart,new LinearLayout.LayoutParams(-1,dp(184)));
         addText(network,"Counts traffic handled by the VPN core, including checks and direct rules. Apps excluded from VPN are not counted. Rates show current usage, not maximum connection speed.",12,MUTED);content.addView(network);
 
+        content=dashboard.pane(NativeDashboardLayout.Destination.NODES);
         LinearLayout country=card();section(country,"Preferred countries");countries=addText(country,"Fastest healthy node anywhere",15,INK);
         addText(country,"Uses your first country with healthy, service-checked nodes. Falls back to other countries when needed.",13,MUTED);
         Button edit=button("Edit priority order",false);edit.setOnClickListener(v->countryDialog());country.addView(edit,full());content.addView(country);
 
+        content=dashboard.pane(NativeDashboardLayout.Destination.ROUTING);
         LinearLayout routing=card();section(routing,"Routing & automatic selection");
         globalMode=new Switch(this);globalMode.setText("Global mode");routing.addView(globalMode,full());
         globalMode.setOnCheckedChangeListener((view,on)->{if(app.settings().optBoolean("globalMode")!=on)try{app.setSettings(new JSONObject().put("globalMode",on));}catch(Exception invalid){toast(invalid.getMessage());render();}});
         routingStatus=addText(routing,"",13,MUTED);
         Button split=button("Split tunneling & websites",false);split.setOnClickListener(v->splitDialog());routing.addView(split,full());
-        Button settings=button("Automatic selection settings",false);settings.setOnClickListener(v->settingsDialog());routing.addView(settings,full());content.addView(routing);
+        Button inspect=button("Check website route",false);inspect.setId(R.id.route_inspector_action);inspect.setOnClickListener(v->RouteInspectorDialog.show(this,app));routing.addView(inspect,full());
+        addText(routing,"Saved rules describe intended routing. Check website route opens a fresh trusted TLS connection and observes the native route; it does not test other apps’ TUN paths.",12,MUTED);content.addView(routing);
 
+        content=dashboard.pane(NativeDashboardLayout.Destination.PROTECTION);
+        LinearLayout protection=card();section(protection,"Android VPN coverage");
+        protectionStatus=addText(protection,"No active VPN interface",17,CYAN);protectionStatus.setId(R.id.protection_status);
+        addText(protection,"Android VpnService captures IPv4 and IPv6 for the configured apps. Autopilot’s own UID is excluded. Website direct rules and excluded apps use the ordinary network. DNS for captured traffic is handled by the VPN core.",13,MUTED);
+        addText(protection,"Always-on VPN and ‘Block connections without VPN’ are Android settings. This dashboard does not enable or verify them. It does not implement a device-wide firewall, inbound audit, threat filtering or quarantine.",13,MUTED);
+        Button vpnSettings=button("Open Android VPN settings",false);vpnSettings.setOnClickListener(v->{Intent intent=new Intent(Settings.ACTION_VPN_SETTINGS);if(intent.resolveActivity(getPackageManager())!=null)startActivity(intent);else toast("VPN settings unavailable");});protection.addView(vpnSettings,full());
+        Button coverage=button("Connection diagnostics",false);coverage.setOnClickListener(v->diagnostics());protection.addView(coverage,full());content.addView(protection);
+
+        content=dashboard.pane(NativeDashboardLayout.Destination.ACCOUNTS);
         LinearLayout accounts=card();section(accounts,"VPN accounts");
         oneStatus=accountRow(accounts,"OneVPN","onevpn");v1Status=v1Row(accounts);octoStatus=accountRow(accounts,"Octohide","octohide");
         addText(accounts,"Sign in to OneVPN or Octohide, or set your V1VPN subscription URL. Subscription URLs, sessions and imported configurations are encrypted with Android Keystore. Passwords are not saved.",12,MUTED); content.addView(accounts);
@@ -97,10 +110,13 @@ public final class MainActivity extends Activity {
         Button load=button("Import / replace configuration",false);load.setOnClickListener(v->importConfiguration());imports.addView(load,full());
         Button remove=button("Remove imported configuration",false);remove.setOnClickListener(v->{if(app.providers.status("import").optInt("nodeCount")==0){toast("No imported configuration");return;}new AlertDialog.Builder(this).setTitle("Remove imported configuration?").setMessage("Removes only the encrypted imported nodes. Provider accounts remain connected.").setPositiveButton("Remove",(d,w)->providerJob("import",()->app.providers.logout("import"))).setNegativeButton("Cancel",null).show();});imports.addView(remove,full());content.addView(imports);
 
+        content=dashboard.pane(NativeDashboardLayout.Destination.SETTINGS);
+        LinearLayout selectionSettings=card();section(selectionSettings,"Automatic selection");Button settings=button("Automatic selection settings",false);settings.setOnClickListener(v->settingsDialog());selectionSettings.addView(settings,full());content.addView(selectionSettings);
         LinearLayout updates=card();section(updates,"App updates");updateSummary=addText(updates,"Autopilot "+BuildConfig.VERSION_NAME,13,MUTED);
         addText(updates,getString(R.string.update_download_features),12,MUTED);
         Button openUpdates=button("Updates",false);openUpdates.setOnClickListener(v->updatesDialog());updates.addView(openUpdates,full());content.addView(updates);
 
+        content=dashboard.pane(NativeDashboardLayout.Destination.NODES);
         LinearLayout nodes=card();section(nodes,"Nodes");nodeSummary=addText(nodes,"No nodes yet",13,MUTED);nodeList=column();nodes.addView(nodeList);content.addView(nodes);
         addText(content,"Autopilot Android · "+BuildConfig.VERSION_NAME,12,MUTED);
         render();
@@ -119,6 +135,8 @@ public final class MainActivity extends Activity {
     private void render(){
         if(isFinishing())return;
         JSONObject s=app.state();String p=s.optString("phase","idle"),current=s.optString("current","");
+        dashboard.status(current.isEmpty()?"No selected route":("connected".equals(p)?"Selected route · ":"Route status · ")+current);
+        protectionStatus.setText(ProtectionStatus.describe(s,app.settings(),app.routingRestartPending()));
         renderNetwork(s.optJSONObject("network"));
         boolean running=app.engine!=null && !Set.of("stopped","idle","error").contains(p);
         boolean connected=p.equals("connected")&&!current.isEmpty();
@@ -187,6 +205,7 @@ public final class MainActivity extends Activity {
         }
     }
     private void renderNetwork(JSONObject network){
+        trafficChart.refresh();
         JSONObject exit=network==null?null:network.optJSONObject("exit"),traffic=network==null?null:network.optJSONObject("traffic");
         String exitPhase=exit==null?"idle":exit.optString("phase","idle");
         String code=exit==null?"":exit.optString("country","");boolean measured=Set.of("verified","mismatch").contains(exitPhase);

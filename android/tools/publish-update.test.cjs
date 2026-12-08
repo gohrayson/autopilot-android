@@ -3,7 +3,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const { spawnSync } = require('node:child_process');
 const publisher = require('./publish-update.cjs');
+const sourceFixtures = require('./source-fixtures.cjs');
 
 const GRADLE = "applicationId 'app.autopilot.android'\nversionName '0.1.2'\nversionCode 3\nminSdk 26\n";
 const VERSION = publisher.parseVersion(GRADLE);
@@ -15,11 +19,12 @@ const BASE = 'https://api.github.com/repos/gohrayson/autopilot-android';
 // Minimal uncompressed ZIP fixture; central-directory/local names are exercised.
 function zip(entries) {
   const locals = [], central = []; let offset = 0;
-  for (const [name, value] of entries) {
+  for (const [name, value, attributes = {}] of entries) {
     const filename = Buffer.from(name), bytes = Buffer.from(value);
     const header = Buffer.alloc(30); header.writeUInt32LE(0x04034b50); header.writeUInt16LE(20, 4);
     header.writeUInt32LE(bytes.length, 18); header.writeUInt32LE(bytes.length, 22); header.writeUInt16LE(filename.length, 26);
     const directory = Buffer.alloc(46); directory.writeUInt32LE(0x02014b50); directory.writeUInt16LE(20, 6);
+    directory.writeUInt32LE((((attributes.unixMode || 0) * 0x10000) + (attributes.dosAttributes || 0)) >>> 0, 38);
     directory.writeUInt32LE(bytes.length, 20); directory.writeUInt32LE(bytes.length, 24); directory.writeUInt16LE(filename.length, 28); directory.writeUInt32LE(offset, 42);
     locals.push(header, filename, bytes); central.push(directory, filename); offset += header.length + filename.length + bytes.length;
   }
@@ -37,7 +42,9 @@ function nativeFixture(source = Buffer.from('synthetic complete corresponding na
   return { manifest, patch, aar, windows, source, sources };
 }
 const NATIVE = nativeFixture();
-const SOURCES = [['android/app/build.gradle', GRADLE], ['android/app/src/main/java/app/autopilot/android/VpnEngine.java', ENGINE], ...NATIVE.sources];
+const FIXTURE_SOURCES = sourceFixtures.REQUIRED_SOURCE_FILES.map(name => [name, fs.readFileSync(path.join(__dirname, '../..', ...name.split('/')))]);
+const SOURCES = [['android/app/build.gradle', GRADLE], ['android/app/src/main/java/app/autopilot/android/VpnEngine.java', ENGINE], ...NATIVE.sources, ...FIXTURE_SOURCES];
+const sourceReader = sources => { const files = new Map(sources.map(([name, bytes]) => [name, Buffer.from(bytes)])); return name => files.get(name) || null; };
 function installNative(files, native = NATIVE) {
   files.set(path.join(ROOT, 'android/app/libs', native.manifest.android.file), native.aar);
   files.set(path.join(ROOT, 'vendor/mihomo/mihomo.exe'), native.windows);
@@ -72,7 +79,7 @@ function unifiedFixture({ desktopVersion = '0.4.0', exeVersion = '0.4.0', contra
   const gradle = GRADLE.replace('0.1.2', '0.4.0').replace('versionCode 3', 'versionCode 10');
   const geo = Buffer.alloc(4 * 1024 * 1024 + 7, 37), geoName = 'android/app/src/main/assets/geoip.metadb', geoManifest = 'android/app/src/main/assets/geoip-manifest.json';
   const contract = Buffer.from(JSON.stringify({ schemaVersion: 1, productVersion: contractVersion, androidVersionCode: 10 }));
-  const source = [[SOURCES[0][0], gradle], SOURCES[1], [geoName, geo], [geoManifest, JSON.stringify({ name: 'geoip.metadb', size: geo.length, sha256: HASH(geo) })], ['android/app/src/main/assets/product-contract.json', contract], ...NATIVE.sources];
+  const source = [[SOURCES[0][0], gradle], SOURCES[1], [geoName, geo], [geoManifest, JSON.stringify({ name: 'geoip.metadb', size: geo.length, sha256: HASH(geo) })], ['android/app/src/main/assets/product-contract.json', contract], ...NATIVE.sources, ...FIXTURE_SOURCES];
   const desktop = { version: desktopVersion, productName: 'Autopilot', build: { appId: 'local.autopilot.proxy', productName: 'Autopilot', win: { target: ['portable', 'nsis'] } } };
   const files = new Map(source.map(([name, content]) => [path.join(ROOT, ...name.split('/')), Buffer.from(content)]));
   installNative(files);
@@ -85,18 +92,25 @@ function unifiedFixture({ desktopVersion = '0.4.0', exeVersion = '0.4.0', contra
   return { files, read, source, version: publisher.parseVersion(gradle), prepare: () => publisher.prepareRelease({ root: ROOT, read, now: new Date('2026-10-23T00:00:00Z'), notes: 'Unify desktop and Android functionality.', verifyApk() {} }) };
 }
 
-function fakeApi(prepared, { existingPublic = false, draftExisting = false, mismatch = false, badUploadOrigin = false, duplicate = false, publicationResponse = {} } = {}) {
+function releaseRecord(prepared, id = 71, patch = {}) {
+  return { id, name: `Autopilot${prepared.windowsManifest ? '' : ' Android'} ${prepared.manifest.versionName}`, draft: true, prerelease: false,
+    tag_name: prepared.tag, url: `${BASE}/releases/${id}`, upload_url: `https://uploads.github.com/repos/gohrayson/autopilot-android/releases/${id}/assets{?name,label}`, ...patch };
+}
+
+function fakeApi(prepared, { existingPublic = false, draftExisting = false, mismatch = false, badUploadOrigin = false, duplicate = false, publicationResponse = {}, tagInvisible = false, releasePages = null } = {}) {
   const calls = [];
   let release = (draftExisting || existingPublic) ? makeRelease(!existingPublic) : null;
   let assets = [];
-  function makeRelease(draft = true) { return { id: 71, draft, prerelease: false, tag_name: prepared.tag, url: `${BASE}/releases/71`, upload_url: `${badUploadOrigin ? 'https://attacker.invalid' : 'https://uploads.github.com'}/repos/gohrayson/autopilot-android/releases/71/assets{?name,label}` }; }
+  function makeRelease(draft = true) { return releaseRecord(prepared, 71, { draft, upload_url: `${badUploadOrigin ? 'https://attacker.invalid' : 'https://uploads.github.com'}/repos/gohrayson/autopilot-android/releases/71/assets{?name,label}` }); }
   function remote(asset, index) { return { id: 100 + index, name: asset.name, state: 'uploaded', size: asset.size, digest: `sha256:${mismatch ? '0'.repeat(64) : asset.sha256}`, browser_download_url: `https://github.com/gohrayson/autopilot-android/releases/download/${prepared.tag}/${asset.name}` }; }
   if (draftExisting) assets = prepared.assets.map(remote);
   if (duplicate && assets.length) assets.push({ ...assets[0], id: 999 });
   return { calls, api: {
     async get(suffix) {
       calls.push(['GET', suffix]);
-      if (suffix.startsWith('/releases/tags/')) return release;
+      if (suffix.startsWith('/releases/tags/')) return tagInvisible ? null : release;
+      const page = /^\/releases\?per_page=100&page=([1-9]\d*)$/.exec(suffix);
+      if (page) return releasePages !== null ? releasePages[Number(page[1]) - 1] ?? [] : release ? [release] : [];
       if (suffix === '/releases/71/assets?per_page=100') return assets;
       if (suffix.startsWith('/releases/assets/')) return assets.find(asset => asset.id === Number(suffix.split('/').at(-1)));
       if (suffix === '/releases/71') return { ...release, assets };
@@ -167,6 +181,92 @@ test('manifest rejects unsupported fields, unsafe notes and foreign download ori
   assert.throws(() => publisher.validateManifest({ ...manifest, notes: 'x'.repeat(4097) }), /oversized/);
   assert.throws(() => publisher.validateManifest({ ...manifest, apkUrl: 'https://attacker.invalid/app.apk' }), /URL/);
 });
+
+test('source fixture catalog is bounded, immutable and restricted to exact reserved test paths and sizes', () => {
+  assert.ok(sourceFixtures.SOURCE_FIXTURES.length <= 16);
+  assert.equal(Object.isFrozen(sourceFixtures.SOURCE_FIXTURES), true);
+  assert.equal(sourceFixtures.validateFixtureSet(sourceReader(SOURCES)).size, sourceFixtures.SOURCE_FIXTURES.length + 1);
+  for (const patch of [{ path: 'android/app/src/main/res/raw/production-key.pem' }, { path: 'android/app/src/test/resources/other.p12' },
+    { path: 'android/source-fixtures/../production.pem' }, { sizeBytes: 0 }, { sizeBytes: 65537 }, { sha256: '0'.repeat(64) }]) {
+    const changed = sourceFixtures.SOURCE_FIXTURES.map((entry, index) => ({ ...entry, ...(index === 0 ? patch : {}) }));
+    assert.throws(() => sourceFixtures.validateFixtureManifest(changed), /manifest|scope/);
+  }
+  assert.throws(() => sourceFixtures.validateFixtureManifest([...sourceFixtures.SOURCE_FIXTURES, sourceFixtures.SOURCE_FIXTURES[0]]), /inventory/);
+});
+
+test('every approved fixture and executing manifest must match pins even when ZIP and local bytes agree', () => {
+  for (const entry of sourceFixtures.SOURCE_FIXTURES) {
+    const changed = SOURCES.map(([name, content]) => { const bytes = Buffer.from(content); if (name === entry.path) bytes[0] ^= 1; return [name, bytes]; });
+    assert.throws(() => publisher.verifySourceZip(zip(changed), VERSION, sourceReader(changed)), /SHA-256/);
+    const missing = SOURCES.filter(([name]) => name !== entry.path);
+    assert.throws(() => publisher.verifySourceZip(zip(missing), VERSION, sourceReader(SOURCES)), /missing required offline TLS fixtures/);
+    assert.throws(() => publisher.verifySourceZip(zip(SOURCES), VERSION, sourceReader(missing)), /missing required fixture/);
+  }
+  const manifestChanged = SOURCES.map(([name, value]) => [name, name === sourceFixtures.MANIFEST_PATH ? Buffer.from(value.toString().replace("'use strict'", "'use other!'")) : value]);
+  assert.throws(() => publisher.verifySourceZip(zip(manifestChanged), VERSION, sourceReader(manifestChanged)), /source manifest SHA-256/);
+  const noManifest = SOURCES.filter(([name]) => name !== sourceFixtures.MANIFEST_PATH);
+  assert.throws(() => publisher.verifySourceZip(zip(noManifest), VERSION, sourceReader(SOURCES)), /source manifest/);
+});
+
+test('source ZIP cannot extend fixture exceptions into production, unknown names, casing, traversal or links', () => {
+  const key = sourceFixtures.SOURCE_FIXTURES[1], keyBytes = sourceReader(SOURCES)(key.path);
+  for (const name of ['android/app/src/main/res/raw/test-key.pem', 'android/source-fixtures/other-key.pem', 'android/app/src/test/resources/other.p12',
+    'android/source-fixtures/route-inspector/../route-inspector/trusted-key.pem', key.path + ':secret', key.path + '.', key.path + ' ', key.path.replaceAll('/', '\\')]) {
+    const expanded = [...SOURCES, [name, keyBytes]];
+    assert.throws(() => publisher.verifySourceZip(zip(expanded), VERSION, sourceReader(expanded)), /Private/);
+  }
+  for (const attributes of [{ unixMode: 0o120777 }, { unixMode: 0o040755 }, { dosAttributes: 0x400 }]) {
+    assert.throws(() => publisher.verifySourceZip(zip(SOURCES.map(([name, bytes]) => [name, bytes, name === key.path ? attributes : {}])), VERSION, sourceReader(SOURCES)), /reparse/);
+  }
+  const wrongCase = SOURCES.map(([name, bytes]) => [name === key.path ? name.replace('trusted-key', 'Trusted-key') : name, bytes]);
+  assert.throws(() => publisher.verifySourceZip(zip(wrongCase), VERSION, sourceReader(SOURCES)), /casing/);
+  assert.throws(() => sourceFixtures.validateFixtureBytes('android/app/src/main/res/raw/test-key.pem', keyBytes), /unapproved/);
+});
+
+function temporaryFixtureTree(t) {
+  const parent = fs.realpathSync(os.tmpdir()), root = fs.mkdtempSync(path.join(parent, 'autopilot-source-fixtures-'));
+  t.after(() => {
+    const resolved = fs.realpathSync(root); assert.equal(path.dirname(resolved), parent); assert.ok(path.basename(resolved).startsWith('autopilot-source-fixtures-'));
+    fs.rmSync(resolved, { recursive: true, force: true });
+  });
+  for (const [name, bytes] of SOURCES) { const target = path.join(root, ...name.split('/')); fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, bytes); }
+  return { root, android: path.join(root, 'android') };
+}
+
+test('filesystem fixtures reject missing/modified/miscased bytes and linked fixture directories', t => {
+  const { root, android } = temporaryFixtureTree(t), key = path.join(root, ...sourceFixtures.SOURCE_FIXTURES[1].path.split('/'));
+  assert.equal(sourceFixtures.readFilesystemFixtures(android).size, sourceFixtures.SOURCE_FIXTURES.length + 1);
+  const original = fs.readFileSync(key);
+  const renamed = path.join(path.dirname(key), 'Trusted-key.pem'); fs.renameSync(key, renamed);
+  assert.throws(() => sourceFixtures.readFilesystemFixtures(android), /casing|missing/); fs.renameSync(renamed, key);
+  fs.unlinkSync(key); assert.throws(() => sourceFixtures.readFilesystemFixtures(android), /missing/);
+  fs.writeFileSync(key, Buffer.concat([original, Buffer.from('extra')])); assert.throws(() => sourceFixtures.readFilesystemFixtures(android), /size|SHA-256/);
+  fs.writeFileSync(key, original);
+  const directory = path.join(android, 'source-fixtures'), relocated = path.join(root, 'relocated-fixtures');
+  fs.renameSync(directory, relocated); fs.symlinkSync(relocated, directory, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => sourceFixtures.readFilesystemFixtures(android), /reparse|symlink/);
+});
+
+test('PowerShell source exporter preserves only exact pinned fixtures and refuses tampered/missing/unknown fixtures', { skip: process.platform !== 'win32' }, t => {
+  const { root, android } = temporaryFixtureTree(t);
+  for (const tool of ['package-source.ps1', 'set-source-zip-modes.cjs']) fs.copyFileSync(path.join(__dirname, tool), path.join(android, 'tools', tool));
+  const publicTestKey = sourceReader(SOURCES)(sourceFixtures.SOURCE_FIXTURES[1].path);
+  fs.writeFileSync(path.join(android, 'real-user-key.pem'), publicTestKey);
+  const invoke = output => spawnSync(path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+    ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(android, 'tools/package-source.ps1'), '-OutputPath', output],
+    { encoding: 'utf8', windowsHide: true, timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
+  const output = path.join(root, 'fixture-source.zip'), result = invoke(output);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const readLocal = name => { try { return fs.readFileSync(path.join(root, ...name.split('/'))); } catch { return null; } };
+  assert.equal(publisher.verifySourceZip(fs.readFileSync(output), VERSION, readLocal), SOURCES.length + 2);
+  const key = path.join(root, ...sourceFixtures.SOURCE_FIXTURES[1].path.split('/')), original = fs.readFileSync(key);
+  fs.writeFileSync(key, Buffer.concat([original, Buffer.from('changed')]));
+  const tampered = path.join(root, 'tampered.zip'); assert.notEqual(invoke(tampered).status, 0); assert.equal(fs.existsSync(tampered), false);
+  fs.unlinkSync(key); const missing = path.join(root, 'missing.zip'); assert.notEqual(invoke(missing).status, 0); assert.equal(fs.existsSync(missing), false);
+  fs.writeFileSync(key, original);
+  fs.writeFileSync(path.join(android, 'source-fixtures/route-inspector/unknown.pem'), publicTestKey);
+  assert.notEqual(invoke(path.join(root, 'unknown.zip')).status, 0);
+});
 test('credential lookup is noninteractive, shell-free and never printed', () => {
   let invoked = false;
   const token = publisher.credentials({}, (file, args, options) => {
@@ -231,6 +331,102 @@ test('matching drafts resume without duplicate uploads; public releases are immu
   await assert.rejects(publisher.publishRelease(prepared, existing.api, { publish: true }), /overwrite existing public/);
   assert.equal(existing.calls.length, 1);
 });
+test('an exact draft invisible to tag lookup resumes via release listing without duplicate POST or uploads', async () => {
+  const prepared = unifiedFixture().prepare(), fake = fakeApi(prepared, { draftExisting: true, tagInvisible: true });
+  assert.equal((await publisher.publishRelease(prepared, fake.api)).published, false);
+  assert.ok(fake.calls.some(call => call[0] === 'GET' && call[1] === '/releases?per_page=100&page=1'));
+  assert.equal(fake.calls.some(call => ['POST', 'UPLOAD', 'PATCH'].includes(call[0])), false);
+  assert.equal((await publisher.publishRelease(prepared, fake.api, { publish: true })).published, true);
+  assert.equal(fake.calls.some(call => call[0] === 'POST' || call[0] === 'UPLOAD'), false);
+  assert.equal(fake.calls.filter(call => call[0] === 'PATCH').length, 1);
+  assert.equal(fake.calls.at(-1)[2].tag_name, prepared.tag);
+});
+
+test('draft discovery checks later pages and completes enumeration before creating a new release', async () => {
+  const prepared = fixture();
+  const first = Array.from({ length: 100 }, (_, i) => releaseRecord(prepared, 1000 + i, { name: `Other release ${i}`, tag_name: `other-v${i}`, draft: false }));
+  const resumed = fakeApi(prepared, { draftExisting: true, tagInvisible: true, releasePages: [first, [releaseRecord(prepared)]] });
+  await publisher.publishRelease(prepared, resumed.api);
+  assert.ok(resumed.calls.some(call => call[1] === '/releases?per_page=100&page=2'));
+  assert.equal(resumed.calls.some(call => call[0] === 'POST' || call[0] === 'UPLOAD'), false);
+  const created = fakeApi(prepared, { tagInvisible: true, releasePages: [first, []] });
+  await publisher.publishRelease(prepared, created.api);
+  const pageIndex = created.calls.findIndex(call => call[1] === '/releases?per_page=100&page=2');
+  const postIndex = created.calls.findIndex(call => call[0] === 'POST');
+  assert.ok(pageIndex >= 0 && postIndex > pageIndex);
+  assert.equal(created.calls.filter(call => call[0] === 'POST').length, 1);
+});
+
+test('duplicate matching drafts and public conflicts are refused even when tag lookup returns 404', async () => {
+  const prepared = fixture();
+  for (const records of [[releaseRecord(prepared), releaseRecord(prepared, 72)], [releaseRecord(prepared, 72, { draft: false })],
+    [releaseRecord(prepared), releaseRecord(prepared, 72, { draft: false })]]) {
+    const fake = fakeApi(prepared, { draftExisting: true, tagInvisible: true, releasePages: [records] });
+    await assert.rejects(publisher.publishRelease(prepared, fake.api, { publish: true }), /Ambiguous|conflicting public/);
+    assert.equal(fake.calls.some(call => ['POST', 'UPLOAD', 'PATCH'].includes(call[0])), false);
+  }
+  const visible = fakeApi(prepared, { draftExisting: true, releasePages: [[releaseRecord(prepared), releaseRecord(prepared, 72)]] });
+  await assert.rejects(publisher.publishRelease(prepared, visible.api), /Ambiguous/);
+  assert.equal(visible.calls.some(call => ['POST', 'UPLOAD', 'PATCH'].includes(call[0])), false);
+  const fullFirstPage = [releaseRecord(prepared), ...Array.from({ length: 99 }, (_, i) => releaseRecord(prepared, 1000 + i, { name: `Other ${i}`, tag_name: `other-${i}` }))];
+  for (const later of [releaseRecord(prepared, 72), releaseRecord(prepared, 72, { draft: false })]) {
+    const paged = fakeApi(prepared, { draftExisting: true, tagInvisible: true, releasePages: [fullFirstPage, [later]] });
+    await assert.rejects(publisher.publishRelease(prepared, paged.api), /Ambiguous|conflicting public/);
+    assert.equal(paged.calls.some(call => ['POST', 'UPLOAD', 'PATCH'].includes(call[0])), false);
+  }
+});
+
+test('draft discovery requires exact name, tag, stable draft, ID and canonical API/upload identity', async () => {
+  const prepared = fixture();
+  for (const patch of [{ name: 'A different release' }, { tag_name: 'untagged-fixture' }, { prerelease: true },
+    { id: 0 }, { url: 'https://api.github.com/repos/other/project/releases/71' },
+    { upload_url: null }, { upload_url: 'https://uploads.github.com/repos/other/project/releases/71/assets{?name,label}' }]) {
+    const fake = fakeApi(prepared, { draftExisting: true, tagInvisible: true, releasePages: [[releaseRecord(prepared, 71, patch)]] });
+    await assert.rejects(publisher.publishRelease(prepared, fake.api, { publish: true }), /identity|untrusted/);
+    assert.equal(fake.calls.some(call => ['POST', 'UPLOAD', 'PATCH'].includes(call[0])), false);
+  }
+  const disagreement = fakeApi(prepared, { draftExisting: true, releasePages: [[]] });
+  await assert.rejects(publisher.publishRelease(prepared, disagreement.api), /disagree/);
+  assert.equal(disagreement.calls.some(call => ['POST', 'UPLOAD', 'PATCH'].includes(call[0])), false);
+});
+
+test('malformed, repeated or page-bound release listings fail closed before creation or upload', async () => {
+  const prepared = fixture();
+  const pages = Array.from({ length: 10 }, (_, page) => Array.from({ length: 100 }, (_, i) =>
+    releaseRecord(prepared, 1000 + page * 100 + i, { name: `Other ${page}-${i}`, tag_name: `other-${page}-${i}` })));
+  const oversized = [[...pages[0], releaseRecord(prepared, 999999, { name: 'Other overflow', tag_name: 'other-overflow' })]];
+  for (const releasePages of [[false], oversized, [pages[0], [pages[0][0]]], pages]) {
+    const fake = fakeApi(prepared, { tagInvisible: true, releasePages });
+    await assert.rejects(publisher.publishRelease(prepared, fake.api), /enumerate|repeated|page bound/);
+    assert.equal(fake.calls.some(call => ['POST', 'UPLOAD', 'PATCH'].includes(call[0])), false);
+    assert.equal(fake.calls.some(call => call[1] === '/releases?per_page=100&page=11'), false);
+  }
+});
+
+test('a listed candidate is rechecked by ID and known bad assets are refused before filling missing assets', async () => {
+  const prepared = fixture(), changed = fakeApi(prepared, { draftExisting: true, tagInvisible: true });
+  const changedGet = changed.api.get;
+  changed.api.get = async suffix => {
+    const result = await changedGet(suffix);
+    return suffix === '/releases/71' ? { ...result, tag_name: 'changed-after-listing' } : result;
+  };
+  await assert.rejects(publisher.publishRelease(prepared, changed.api), /identity/);
+  assert.equal(changed.calls.some(call => ['POST', 'UPLOAD', 'PATCH'].includes(call[0])), false);
+  for (const unexpected of [true, false]) {
+    const fake = fakeApi(prepared, { draftExisting: true, tagInvisible: true }), original = fake.api.get;
+    fake.api.get = async suffix => {
+      const result = await original(suffix);
+      if (suffix !== '/releases/71/assets?per_page=100') return result;
+      const partial = result.slice(1).map(item => ({ ...item }));
+      if (unexpected) partial.push({ ...result[0], id: 999, name: 'unreviewed-file.txt' });
+      else partial.at(-1).digest = 'sha256:' + '0'.repeat(64);
+      return partial;
+    };
+    await assert.rejects(publisher.publishRelease(prepared, fake.api), /unexpected|differs/);
+    assert.equal(fake.calls.some(call => ['POST', 'UPLOAD', 'PATCH'].includes(call[0])), false);
+  }
+});
+
 test('hash mismatch, foreign upload origin and duplicate draft assets block publication', async () => {
   const prepared = fixture();
   for (const options of [{ mismatch: true }, { badUploadOrigin: true }, { draftExisting: true, duplicate: true }]) {
@@ -298,7 +494,7 @@ test('publisher requires pinned native identities and exact AAR, Windows and cor
 
 test('source ZIP requires pinned manifest, patch and full native source, with only the exact tar path above ordinary limit', () => {
   const large = nativeFixture(Buffer.alloc(4 * 1024 * 1024 + 1, 37));
-  const source = [...SOURCES.slice(0, 2), ...large.sources];
+  const source = [...SOURCES.slice(0, 2), ...large.sources, ...FIXTURE_SOURCES];
   const readLocal = name => { const bytes = new Map(source).get(name); return bytes === undefined ? null : Buffer.from(bytes); };
   assert.equal(publisher.verifySourceZip(zip(source), VERSION, readLocal), source.length);
   for (const required of large.sources.map(([name]) => name)) assert.throws(() => publisher.verifySourceZip(zip(source.filter(([name]) => name !== required)), VERSION, readLocal), /must include/);

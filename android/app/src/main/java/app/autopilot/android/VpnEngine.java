@@ -5,6 +5,7 @@ import android.os.ParcelFileDescriptor;
 import io.github.oviron.libmihomo.*;
 import org.json.*;
 import java.io.*;
+import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
@@ -17,6 +18,10 @@ public final class VpnEngine {
     private final AutopilotVpnService service;
     private final AutopilotApp app;
     private final AndroidNetworkTelemetry telemetry;
+    private final AndroidRouteInspector routeInspector;
+    private volatile AndroidRouteInspector.Context routeInspectorContext;
+    private int routeInspectorPort;
+    private String installedSavedRules="";
     private final ScheduledExecutorService worker=Executors.newSingleThreadScheduledExecutor();
     private final ServiceChecks checks=new ServiceChecks();
     private final ReachabilityChecks candidateReachability=new ReachabilityChecks(),watchdogReachability=new ReachabilityChecks();
@@ -76,8 +81,16 @@ public final class VpnEngine {
     private File home;
     public VpnEngine(AutopilotVpnService service,AutopilotApp app){this.service=service;this.app=app;
         this.telemetry=new AndroidNetworkTelemetry(app.getSharedPreferences("network-telemetry",android.content.Context.MODE_PRIVATE),app::publishNetworkTelemetry);
+        this.routeInspector=new AndroidRouteInspector(new AndroidRouteInspector.Backend(){
+            public AndroidRouteInspector.Context context(){AndroidRouteInspector.Context context=routeInspectorContext;long revision=app.inspectionSettingsRevision();return context!=null&&(revision&1)==0&&context.settingsRevision==revision&&app.engine==VpnEngine.this&&running.get()&&!stopping.get()?context:null;}
+            public JSONObject settings(){return app.settings();}
+            public JSONObject connections(long timeout)throws Exception{return action("getConnections",null,timeout);}
+            public void diagnostic(String phase,String code,long at){app.log("route-inspector",phase+":"+code);}
+        });
         this.discovery=createDiscovery();this.selectedProviderRecovery=new SelectedProviderRecovery(app::requestRecovery,this::requestAccountCatalogRecovery,()->app.log("provider","RECOVERY_QUEUE_FAILED"));}
     public void refreshExitLocation(){telemetry.checkExitNow();}
+    public AndroidRouteInspector routeInspector(){return routeInspector;}
+    void invalidateRouteInspector(){routeInspectorContext=null;routeInspector.invalidate();}
     private DiscoveryCoordinator<Node> createDiscovery(){
         return new DiscoveryCoordinator<>(new DiscoveryCoordinator.Scheduler(){
             public void execute(Runnable job){submit(job::run);}
@@ -194,6 +207,7 @@ public final class VpnEngine {
     });}
     public void stop(){
         if(!stopping.compareAndSet(false,true))return;
+        routeInspectorContext=null;routeInspector.close();
         telemetry.close();
         discovery.close();cancelDiscoveryNetwork();
         monitorTarget=null;watchdog.close();watchdogReachability.close();candidateReachability.close();checks.cancelActive();
@@ -220,7 +234,7 @@ public final class VpnEngine {
     public void resumeAuto(){app.setSettings(safePatch("paused",false));preemptSweep();submit(()->{pinned="";if(!profileUsable||nodes.isEmpty()&&!coreSkipped.isEmpty()){nodesChanged();return;}error="";if(current!=null&&phase.equals("connected"))detail=connectedDetail();queueSweep(false);publish();});}
     public void pauseAuto(){app.setSettings(safePatch("paused",true));preemptSweep();submit(()->{discovery.cancelled();finishChecks();detail="Auto paused; the current connection remains selected";updateAccountRecovery(false);publish();});}
     private static JSONObject safePatch(String key,Object value){try{return new JSONObject().put(key,value);}catch(JSONException impossible){throw new IllegalArgumentException(impossible);}}
-    public void settingsChanged(){preferencesChanged();}
+    public void settingsChanged(){invalidateRouteInspector();preferencesChanged();}
     private long settingLong(String key){return app.settings().optLong(key);}
     private boolean paused(){return app.settings().optBoolean("paused");}
     private List<String> required(){JSONArray values=app.settings().optJSONArray("required");ArrayList<String> required=new ArrayList<>();if(values!=null)for(int i=0;i<values.length();i++)required.add(values.optString(i));return required;}
@@ -243,6 +257,7 @@ public final class VpnEngine {
             final ProfileValidation.Result[] validated={null};
             boolean accepted=reloadSafely(new ProfileTransition(){
                 @Override public void pause(){
+                    invalidateRouteInspector();routeInspectorPort=0;
                     invalidateMonitor();profileGeneration++;
                     // Node IDs include the complete outbound configuration. A surviving
                     // ID keeps its ledger; only a matching new watchdog snapshot can
@@ -427,6 +442,7 @@ public final class VpnEngine {
         boolean cancellable;
         synchronized(operationLock){ensureRunning();cancellable=inSweep;inSweep=false;}
         try{
+            invalidateRouteInspector();
             action("changeProxy",new JSONObject().put("group-name","AUTOPILOT").put("proxy-name",node.name).toString(),5000);
             verifySelector(node.name);
             if(closeExisting)action("closeAllConnections",null,5000);
@@ -541,7 +557,7 @@ public final class VpnEngine {
     }
     static boolean obsoleteWatchdogObservation(long observedAt,long lastCheckAt,long fullApplicationProofAt){return observedAt<lastCheckAt||observedAt<fullApplicationProofAt;}
     // Block new unverified connections without tearing down already established flows.
-    private void rejectCurrent()throws Exception{action("changeProxy",new JSONObject().put("group-name","AUTOPILOT").put("proxy-name","REJECT").toString(),5000);current=null;pinned="";invalidateMonitor();phase="degraded";error="NO_HEALTHY_NODE";detail="New connections are blocked until a verified node is available. Existing connections are kept.";}
+    private void rejectCurrent()throws Exception{invalidateRouteInspector();selectionEpoch++;action("changeProxy",new JSONObject().put("group-name","AUTOPILOT").put("proxy-name","REJECT").toString(),5000);current=null;pinned="";invalidateMonitor();phase="degraded";error="NO_HEALTHY_NODE";detail="New connections are blocked until a verified node is available. Existing connections are kept.";}
     private void scheduleRecovery(){JSONArray delays=ProductContract.policy().optJSONArray("recoveryBackoffMs");nextRecovery=now()+delays.optLong(Math.min(recoveryAttempt++,delays.length()-1));}
     private void recoverBounded()throws Exception{if(paused())return;decide(true);if(current==null)scheduleRecovery();}
     private void progress(String step,String message){stage=step;detail=message;publish();}
@@ -622,12 +638,29 @@ public final class VpnEngine {
             .put("listeners",listeners).put("rules",AndroidRouting.buildRules(settings,geoAvailable));
     }
     private JSONObject writeConfig()throws Exception{
-        JSONObject config=configuration(nodes,ports,CoreDnsConfig.DEFAULT,app.settings(),AndroidRouting.geoAvailable(app));
+        JSONObject settings=app.settings();
+        JSONObject config=configuration(nodes,ports,CoreDnsConfig.DEFAULT,settings,AndroidRouting.geoAvailable(app));
+        if(routeInspectorPort==0)routeInspectorPort=allocateRouteInspectorPort();
+        if(routeInspectorPort>0)addRouteInspectorListener(config,routeInspectorPort);
         File staging=new File(home,"config.yaml.tmp"),target=new File(home,"config.yaml");
         try(FileOutputStream out=new FileOutputStream(staging)){out.write(CoreConfigEncoding.encode(config));out.getFD().sync();}
         Files.move(staging.toPath(),target.toPath(),StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);
         installedRules=config.getJSONArray("rules").toString();
+        installedSavedRules=AndroidRouteInspector.savedRules(settings);
         return config;
+    }
+    /** OS-selected free loopback port, separate from all pinned node listeners. */
+    static int allocateRouteInspectorPort(){
+        for(int attempt=0;attempt<16;attempt++)try(ServerSocket reservation=new ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))){
+            int port=reservation.getLocalPort();if(AndroidRouteInspector.validPort(port)&&!Set.of(7890,7891,7892,9090,1053).contains(port))return port;
+        }catch(IOException unavailable){return -1;}
+        return -1;
+    }
+    static void addRouteInspectorListener(JSONObject config,int port)throws Exception{
+        if(!AndroidRouteInspector.validPort(port))throw new IOException("DIAGNOSTIC_PORT_INVALID");
+        JSONArray listeners=config.getJSONArray("listeners");
+        for(int i=0;i<listeners.length();i++){JSONObject listener=listeners.getJSONObject(i);if(port==listener.optInt("port")||AndroidRouteInspector.INBOUND.equals(listener.optString("name")))throw new IOException("DIAGNOSTIC_PORT_CONFLICT");}
+        listeners.put(new JSONObject().put("name",AndroidRouteInspector.INBOUND).put("type","mixed").put("listen","127.0.0.1").put("port",port).put("udp",false));
     }
     private CompletableFuture<JSONObject> actionAsync(String method,Object data)throws JSONException{
         CompletableFuture<JSONObject> result=new CompletableFuture<>();
@@ -662,6 +695,10 @@ public final class VpnEngine {
     private Node findByName(String name){for(Node n:nodes)if(n.name.equals(name))return n;return null;}
     private static long now(){return System.currentTimeMillis();}
     private void publish(){
+        long settingsRevision=app.inspectionSettingsRevision();JSONObject inspectionSettings=app.settings();
+        if((settingsRevision&1)==0&&settingsRevision==app.inspectionSettingsRevision()&&running.get()&&!stopping.get()&&nativeReady&&profileUsable&&tunReady&&routeInspectorPort>0&&installedSavedRules.equals(AndroidRouteInspector.savedRules(inspectionSettings)))
+            routeInspectorContext=new AndroidRouteInspector.Context(this,profileGeneration,selectionEpoch,routeInspectorPort,current==null?"REJECT":current.name,installedRules,installedSavedRules,settingsRevision);
+        else routeInspectorContext=null;
         // Only the serialized controller reads health/maps. Download workers consume one immutable snapshot.
         UpdateRoute next=NO_UPDATE_ROUTE;long time=now();
         if(running.get()&&!stopping.get()&&nativeReady&&profileUsable&&tunReady&&current!=null&&"connected".equals(phase)){
@@ -691,6 +728,8 @@ public final class VpnEngine {
             JSONObject snapshot=new JSONObject().put("phase",phase).put("current",current==null?"":current.name).put("pinned",!pinned.isEmpty())
                 .put("auto",pinned.isEmpty()&&!paused()).put("paused",paused()).put("busy",busy).put("error",error).put("detail",detail).put("stage",stage).put("lastSwitch",lastSwitch).put("nodes",rows).put("tun",tunReady);
             snapshot.put("coreBaselineAccepted",baselineAccepted).put("skippedCount",coreSkipped.size()).put("skippedNodes",skipped);
+            snapshot.put("vpnInterface",service.hasTunnel());
+            snapshot.put("routeInspector",new JSONObject().put("available",routeInspectorContext!=null).put("code",routeInspectorContext==null?"LISTENER_UNAVAILABLE":"PROFILE_ACCEPTED").put("scope",AndroidRouteInspector.SCOPE));
             int cooldownCount=0;long nextEligible=0;for(SelectionPolicy.Health h:health.values())if(h.appRejected&&h.appFailureUntil>time){cooldownCount++;if(nextEligible==0||h.appFailureUntil<nextEligible)nextEligible=h.appFailureUntil;}
             snapshot.put("watchdog",new JSONObject().put("code",watchdogCode.name()).put("lastCheckAt",watchdogLastCheck).put("lastSuccessAt",watchdogLastSuccess)
                 .put("failedOrigins",watchdogFailedOrigins).put("consecutiveFailures",watchdogConsecutive).put("cooldownCount",cooldownCount).put("nextEligibleAt",nextEligible)
@@ -706,6 +745,7 @@ public final class VpnEngine {
         }catch(JSONException ignored){}
     }
     private void cleanup(){
+        routeInspectorContext=null;routeInspector.close();
         telemetry.close();
         updateRoute=NO_UPDATE_ROUTE;
         running.set(false);invalidateMonitor();watchdog.close();watchdogReachability.close();candidateReachability.close();checks.close();

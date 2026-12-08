@@ -20,11 +20,15 @@ public final class AutopilotApp extends Application {
     public volatile String providerBusy = "";
     private volatile JSONObject snapshot = new JSONObject();
     private volatile JSONObject networkTelemetry = new NetworkTelemetryState(null,true).json();
+    final TrafficHistory trafficHistory=new TrafficHistory();
     private volatile String nodeFingerprint="";
     private volatile JSONObject lastCoreDiagnostic;
     private volatile JSONObject currentCoreDiagnostic;
     private SharedPreferences prefs;
     private volatile JSONObject productSettings;
+    private final Object settingsMutationGuard=new Object();
+    private volatile long inspectionSettingsRevision;
+    private int settingsMutationDepth;
     private volatile String appliedRouting;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final CopyOnWriteArrayList<Runnable> listeners = new CopyOnWriteArrayList<>();
@@ -73,11 +77,25 @@ public final class AutopilotApp extends Application {
         if(providerJobs!=null)providerJobs.due();
     }
     public synchronized JSONObject settings(){try{return new JSONObject(productSettings.toString());}catch(JSONException impossible){throw new IllegalStateException(impossible);}}
-    public synchronized void setSettings(JSONObject patch){
-        JSONObject next=ProductSettings.merge(productSettings,patch);
-        if(next.toString().equals(productSettings.toString()))return;
-        if(!prefs.edit().putString("productSettings",next.toString()).commit())throw new IllegalStateException("Android could not save settings");
-        productSettings=next;log("settings","SETTINGS_UPDATED");VpnEngine current=engine;if(current!=null)current.settingsChanged();changed();
+    long inspectionSettingsRevision(){return inspectionSettingsRevision;}
+    public void setSettings(JSONObject patch){
+        synchronized(settingsMutationGuard){
+            synchronized(this){if(ProductSettings.merge(productSettings,patch).toString().equals(productSettings.toString()))return;}
+            // Odd revisions cannot authorize an inspection. Invalidate outside the
+            // preference monitor: completing a check may synchronously call consumers.
+            inspectionSettingsRevision+=(inspectionSettingsRevision&1)==0?1:2;settingsMutationDepth++;
+            try{
+                VpnEngine before=engine;if(before!=null)before.invalidateRouteInspector();
+                synchronized(this){
+                    // A cancellation consumer may reenter this setter. Merge again
+                    // so its unrelated committed changes are not overwritten.
+                    JSONObject next=ProductSettings.merge(productSettings,patch);
+                    if(!prefs.edit().putString("productSettings",next.toString()).commit())throw new IllegalStateException("Android could not save settings");
+                    productSettings=next;
+                }
+                log("settings","SETTINGS_UPDATED");VpnEngine current=engine;if(current!=null)current.settingsChanged();changed();
+            }finally{settingsMutationDepth--;inspectionSettingsRevision+=settingsMutationDepth==0?1:2;changed();}
+        }
     }
     public Set<String> bypassPackages(){return ProductSettings.strings(settings().optJSONArray("bypassApps"));}
     public boolean routingRestartPending(){return engine!=null&&appliedRouting!=null&&!appliedRouting.equals(ProductSettings.routingIdentity(settings()));}
@@ -101,7 +119,7 @@ public final class AutopilotApp extends Application {
         if(providerJobs!=null)providerJobs.failed(names);
     }
     public void requestAccountRecovery(String reason){if(providerJobs!=null)providerJobs.catalogs(reason);}
-    public void publishNetworkTelemetry(JSONObject telemetry){networkTelemetry=telemetry;changed();}
+    public void publishNetworkTelemetry(JSONObject telemetry){networkTelemetry=telemetry;trafficHistory.push(telemetry==null?null:telemetry.optJSONObject("traffic"),System.currentTimeMillis());changed();}
     public JSONObject state(){try{
         JSONObject result=new JSONObject(snapshot.toString());VpnEngine owner=engine;boolean active=owner!=null&&owner.providerWorkAllowed()&&!settings().optBoolean("paused")&&AccountRecoveryPolicy.enabled(settings());
         boolean healthy=false;String selected=result.optString("current");JSONObject watchdog=result.optJSONObject("watchdog");String code=watchdog==null?"":watchdog.optString("code");JSONArray rows=result.optJSONArray("nodes");

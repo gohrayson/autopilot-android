@@ -7,8 +7,19 @@ Paste the private HTTPS subscription URL from the V1VPN dashboard; Octohide
 continues to use its own account. URLs and cached nodes are encrypted with
 Android Keystore. The native fragmentation implementation, exact binary pins
 and corresponding source are described under [native](native/README.md).
-Existing desktop dashboard, graph, route
-inspector and protection controls still need Android counterparts.
+The 0.5.9 source adds six native destinations, a bounded two-minute graph of
+actual telemetry and saved-website route inspection through a separate,
+rule-aware loopback listener. The inspector verifies a fresh trusted TLS
+connection and exact native connection identity; it does not infer the route
+from a saved rule or test another app's Android TUN path. Changes to rules,
+selection or the engine invalidate an old displayed verdict.
+
+The Protection destination reports the observed VPN interface, native TUN and
+configured app scope. It opens Android's own VPN settings; it does not pretend
+to implement Windows Firewall, inbound auditing, threat filtering or app
+quarantine. Those controls and Windows' production whole-device TUN remain
+unfinished counterparts. Hosted/physical runtime acceptance of new source is
+recorded separately; compilation alone is not a completed release.
 
 OneVPN's descriptive request identity is checked against the supplied official
 Android 1.5.4 APK, independently of the Windows client. Its Android application

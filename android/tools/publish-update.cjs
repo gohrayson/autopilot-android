@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
+const sourceFixtures = require('./source-fixtures.cjs');
 const { spawnSync } = require('node:child_process');
 
 const OWNER = 'gohrayson';
@@ -23,6 +24,8 @@ const GEO_ASSET = 'android/app/src/main/assets/geoip.metadb';
 const GEO_MANIFEST = 'android/app/src/main/assets/geoip-manifest.json';
 const PRODUCT_CONTRACT = 'android/app/src/main/assets/product-contract.json';
 const MAX_NOTES = 4096;
+const RELEASE_PAGE_SIZE = 100;
+const MAX_RELEASE_PAGES = 10;
 const MANIFEST_FIELDS = ['schemaVersion', 'packageName', 'versionCode', 'versionName', 'minSdk', 'apkUrl', 'sha256', 'sizeBytes', 'notes', 'publishedAt'];
 const WINDOWS_FIELDS = ['schemaVersion', 'packageName', 'arch', 'versionName', 'installerUrl', 'sha256', 'sizeBytes', 'notes', 'publishedAt'];
 
@@ -151,6 +154,7 @@ function findTools(root) {
 // publication even when someone supplies a hand-made source archive.
 function verifySourceZip(bytes, version, readLocal) {
   if (bytes.length > MAX_SOURCE_ZIP) fail('Source ZIP exceeds the clean source limit.');
+  sourceFixtures.validateFixtureSet(readLocal);
   const native = readNativePin(readLocal).manifest;
   const nativeSource = 'android/native/' + native.source.file;
   let end = -1;
@@ -172,10 +176,13 @@ function verifySourceZip(bytes, version, readLocal) {
     const localOffset = bytes.readUInt32LE(at + 42);
     const next = at + 46 + length + extra + comment;
     const name = bytes.subarray(at + 46, at + 46 + length).toString('utf8');
-    if ([GEO_ASSET, GEO_MANIFEST, NATIVE_MANIFEST, NATIVE_PATCH, nativeSource].some(expected => name.toLowerCase() === expected.toLowerCase() && name !== expected)) fail('Unexpected pinned source path casing.');
-    const entryLimit = name === GEO_ASSET ? MAX_GEO : name === nativeSource ? MAX_NATIVE_SOURCE : 4 * 1024 * 1024;
+    const fixture = sourceFixtures.fixtureForPath(name);
+    if ([GEO_ASSET, GEO_MANIFEST, NATIVE_MANIFEST, NATIVE_PATCH, nativeSource, ...sourceFixtures.REQUIRED_SOURCE_FILES].some(expected => name.toLowerCase() === expected.toLowerCase() && name !== expected)) fail('Unexpected pinned source path casing.');
+    const entryLimit = fixture ? fixture.sizeBytes : name === GEO_ASSET ? MAX_GEO : name === nativeSource ? MAX_NATIVE_SOURCE : 4 * 1024 * 1024;
     if (next > end || flags & 1 || ![0, 8].includes(method) || size > entryLimit || (total += size) > MAX_SOURCE_ZIP) fail('Unsafe source ZIP entry.');
-    if (!name.startsWith('android/') || name.includes('\\') || name.split('/').some(part => !part || part === '.' || part === '..') || names.has(name.toLowerCase()) || /(?:^|\/)(?:build|\.gradle|\.data|\.git|node_modules)(?:\/|$)|(?:^|\/)local\.properties$|\.(?:aar|jks|keystore|enc|dpapi|log|apk|pem|p12|pfx)$|(?:^|\/)(?:\.env(?:\..*)?|settings\.json|credentials[^/]*|diagnostics[^/]*|probe-ready)$/i.test(name)) fail('Private, duplicate or unexpected file in source ZIP.');
+    const privateFile = /(?:^|\/)(?:build|\.gradle|\.data|\.git|node_modules)(?:\/|$)|(?:^|\/)local\.properties$|\.(?:aar|jks|keystore|enc|dpapi|log|apk|pem|p12|pfx)$|(?:^|\/)(?:\.env(?:\..*)?|settings\.json|credentials[^/]*|diagnostics[^/]*|probe-ready)$/i.test(name);
+    const unixKind = (bytes.readUInt32LE(at + 38) >>> 16) & 0o170000, dosAttributes = bytes.readUInt32LE(at + 38) & 0xffff;
+    if (!name.startsWith('android/') || name.includes('\\') || name.split('/').some(part => !part || part === '.' || part === '..' || /[:\x00-\x1f\x7f]/.test(part) || /[. ]$/.test(part)) || names.has(name.toLowerCase()) || (privateFile && !fixture) || (unixKind && unixKind !== 0o100000) || (dosAttributes & 0x410)) fail('Private, duplicate or unexpected file/reparse path in source ZIP.');
     names.add(name.toLowerCase());
     if (localOffset + 30 > bytes.length || bytes.readUInt32LE(localOffset) !== 0x04034b50) fail('Invalid source ZIP local header.');
     const localNameSize = bytes.readUInt16LE(localOffset + 26), localExtraSize = bytes.readUInt16LE(localOffset + 28);
@@ -184,6 +191,8 @@ function verifySourceZip(bytes, version, readLocal) {
     const body = bytes.subarray(start, start + compressed);
     const content = method === 0 ? body : zlib.inflateRawSync(body, { maxOutputLength: entryLimit });
     if (content.length !== size) fail('Incorrect source ZIP entry size.');
+    if (fixture) sourceFixtures.validateFixtureBytes(name, content);
+    if (name === sourceFixtures.MANIFEST_PATH) sourceFixtures.validateManifestSource(content);
     const local = readLocal(name);
     if (!local || !Buffer.from(local).equals(content)) fail(`Source ZIP is stale or contains an unknown file: ${name}. Regenerate it with package-source.ps1.`);
     if (name === GEO_ASSET) { const pinned = pinnedGeo(readLocal); if (size !== pinned.size || sha256(content) !== pinned.sha256) fail('Source ZIP geodata differs from the pinned manifest.'); }
@@ -194,6 +203,7 @@ function verifySourceZip(bytes, version, readLocal) {
   if (at !== end || !names.has('android/app/build.gradle') || !names.has('android/app/src/main/java/app/autopilot/android/vpnengine.java')) fail('Source ZIP is missing the Android application sources.');
   if ((unifiedVersion(version.versionName) || names.has(GEO_ASSET.toLowerCase())) && (!names.has(GEO_ASSET.toLowerCase()) || !names.has(GEO_MANIFEST.toLowerCase()))) fail('Unified source ZIP must include pinned geodata and its manifest.');
   if (![NATIVE_MANIFEST, NATIVE_PATCH, nativeSource].every(name => names.has(name.toLowerCase()))) fail('Source ZIP must include the pinned native manifest, patch and complete corresponding source archive.');
+  if (sourceFixtures.REQUIRED_SOURCE_FILES.some(name => !names.has(name.toLowerCase()))) fail('Source ZIP is missing required offline TLS fixtures or their source manifest.');
   return names.size;
 }
 
@@ -211,6 +221,7 @@ function prepareRelease({ root = REPO_ROOT, notes = '', now, verifyApk, read = f
     verifyApkMetadata(runFile(tools.java, ['-jar', tools.signer, 'verify', '--verbose', '--print-certs', apkPath]), runFile(tools.aapt, ['dump', 'badging', apkPath]), version);
   }
   const source = read(path.join(root, 'dist/android', sourceName));
+  if (read === fs.readFileSync) sourceFixtures.readFilesystemFixtures(path.join(root, 'android'));
   const native = verifyNativeArtifacts(name => read(path.join(root, ...name.split('/'))), { includeSource: true, includeWindows: true });
   const sourceEntries = verifySourceZip(source, version, name => { try { return read(path.join(root, ...name.split('/'))); } catch { return null; } });
   // Stable across draft retries, without writing mutable manifest files locally.
@@ -294,16 +305,50 @@ function verifyAsset(remote, local, releaseId) {
   return remote;
 }
 
-async function publishRelease(prepared, api, { publish = false } = {}) {
-  let release = await api.get(`/releases/tags/${encodeURIComponent(prepared.tag)}`);
-  if (release && release.draft !== true) fail(`Refusing to overwrite existing public release ${prepared.tag}. Increment the version before publishing.`);
-  if (!release) release = await api.post('/releases', { tag_name: prepared.tag, name: `Autopilot${prepared.windowsManifest ? '' : ' Android'} ${prepared.manifest.versionName}`, body: prepared.manifest.notes, draft: true, prerelease: false });
-  if (release.draft !== true || release.tag_name !== prepared.tag || !Number.isSafeInteger(release.id) || release.id < 1 || release.url !== `${API_ROOT}/releases/${release.id}`) fail('Unexpected GitHub draft release identity.');
+function draftIdentity(release, prepared, name, expectedId) {
+  if (!release || release.draft !== true || release.prerelease !== false || release.tag_name !== prepared.tag || release.name !== name ||
+      !Number.isSafeInteger(release.id) || release.id < 1 || (expectedId !== undefined && release.id !== expectedId) ||
+      release.url !== `${API_ROOT}/releases/${release.id}` || typeof release.upload_url !== 'string') fail('Unexpected GitHub draft release identity. Inspect the release before continuing.');
   trustedUploadUrl(release.upload_url, release.id, 'validation');
+  return release;
+}
+
+async function findDraft(prepared, api, name) {
+  const tagged = await api.get(`/releases/tags/${encodeURIComponent(prepared.tag)}`);
+  if (tagged && tagged.draft !== true) fail(`Refusing to overwrite existing public release ${prepared.tag}. Increment the version before publishing.`);
+  if (tagged) draftIdentity(tagged, prepared, name);
+  const seen = new Set(), candidates = [];
+  for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
+    const releases = await api.get(`/releases?per_page=${RELEASE_PAGE_SIZE}&page=${page}`);
+    if (!Array.isArray(releases) || releases.length > RELEASE_PAGE_SIZE) fail('Cannot safely enumerate GitHub releases. Nothing was created.');
+    for (const release of releases) {
+      if (!release || !Number.isSafeInteger(release.id) || release.id < 1 || seen.has(release.id) ||
+          release.url !== `${API_ROOT}/releases/${release.id}` || typeof release.tag_name !== 'string' ||
+          !(release.name === null || typeof release.name === 'string') || typeof release.draft !== 'boolean' || typeof release.prerelease !== 'boolean') fail('Invalid or repeated GitHub release listing identity. Nothing was created.');
+      seen.add(release.id);
+      if (release.tag_name !== prepared.tag && release.name !== name) continue;
+      if (!release.draft) fail(`Refusing a conflicting public release for ${prepared.tag}. Nothing was created.`);
+      candidates.push(draftIdentity(release, prepared, name));
+      if (candidates.length > 1) fail('Ambiguous matching GitHub drafts. Inspect their IDs before continuing; nothing was created.');
+    }
+    if (releases.length < RELEASE_PAGE_SIZE) {
+      const candidate = candidates[0];
+      if (tagged && candidate?.id !== tagged.id) fail('GitHub tag lookup and release listing disagree. Nothing was created.');
+      return candidate ? draftIdentity(await api.get(`/releases/${candidate.id}`), prepared, name, candidate.id) : null;
+    }
+  }
+  fail('GitHub release enumeration exceeded its safe page bound. Nothing was created.');
+}
+
+async function publishRelease(prepared, api, { publish = false } = {}) {
+  const name = `Autopilot${prepared.windowsManifest ? '' : ' Android'} ${prepared.manifest.versionName}`;
+  let release = await findDraft(prepared, api, name);
+  if (!release) release = draftIdentity(await api.post('/releases', { tag_name: prepared.tag, name, body: prepared.manifest.notes, draft: true, prerelease: false }), prepared, name);
   const existing = await api.get(`/releases/${release.id}/assets?per_page=100`);
   if (!Array.isArray(existing) || existing.length >= 100) fail('Cannot safely enumerate draft assets.');
   const wanted = new Set(prepared.assets.map(asset => asset.name));
   if (existing.some(asset => !wanted.has(asset.name)) || new Set(existing.map(asset => asset.name)).size !== existing.length) fail('Draft contains unexpected or duplicate assets; inspect it manually before continuing.');
+  for (const remote of existing) verifyAsset(remote, prepared.assets.find(asset => asset.name === remote.name), release.id);
   for (const asset of prepared.assets) {
     let remote = existing.find(item => item.name === asset.name);
     if (!remote) remote = await api.upload(release.upload_url, release.id, asset);
@@ -311,7 +356,7 @@ async function publishRelease(prepared, api, { publish = false } = {}) {
     verifyAsset(await api.get(`/releases/assets/${remote.id}`), asset, release.id);
   }
   const completed = await api.get(`/releases/${release.id}`);
-  if (!completed || completed.id !== release.id || completed.url !== release.url || completed.draft !== true || completed.tag_name !== prepared.tag || !Array.isArray(completed.assets) || completed.assets.length !== prepared.assets.length) fail('Draft changed before final verification.');
+  if (!completed || completed.id !== release.id || completed.url !== release.url || completed.name !== name || completed.draft !== true || completed.prerelease !== false || completed.tag_name !== prepared.tag || !Array.isArray(completed.assets) || completed.assets.length !== prepared.assets.length) fail('Draft changed before final verification.');
   for (const asset of prepared.assets) verifyAsset(completed.assets.find(remote => remote.name === asset.name), asset, release.id);
   if (publish) {
     const releaseId = release.id;

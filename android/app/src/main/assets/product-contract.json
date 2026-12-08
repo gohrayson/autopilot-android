@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "productVersion": "0.5.8",
-  "androidVersionCode": 27,
+  "productVersion": "0.5.9",
+  "androidVersionCode": 28,
   "services": [
     "claude",
     "chatgpt",
@@ -365,6 +365,20 @@
     },
     {
       "id": "vpn_traffic_counters",
+      "platforms": [
+        "windows",
+        "android"
+      ]
+    },
+    {
+      "id": "traffic_history",
+      "platforms": [
+        "windows",
+        "android"
+      ]
+    },
+    {
+      "id": "website_route_inspection",
       "platforms": [
         "windows",
         "android"

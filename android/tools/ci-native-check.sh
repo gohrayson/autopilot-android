@@ -31,12 +31,35 @@ test -f "$project/app/src/androidTest/java/app/autopilot/android/NetworkTelemetr
 test -f "$project/app/src/androidTest/java/app/autopilot/android/V1SubscriptionNativeRuntimeTest.java"
 test -f "$project/app/src/androidTest/java/app/autopilot/android/V1SubscriptionUiTest.java"
 test -f "$project/app/src/androidTest/java/app/autopilot/android/OneVpnIdentityRuntimeTest.java"
+test -f "$project/app/src/androidTest/java/app/autopilot/android/DashboardRuntimeTest.java"
+test -f "$project/app/src/androidTest/java/app/autopilot/android/RouteInspectorRuntimeTest.java"
+test -f "$project/app/src/androidTest/java/app/autopilot/android/InspectionSettingsRuntimeTest.java"
+# The class list is the runtime catalog; exact method inventory is derived from
+# these source declarations below, rather than maintained as a second list.
+selected_classes=(
+  app.autopilot.android.NativeCoreConfigTest
+  app.autopilot.android.UpdateDownloadRuntimeTest
+  app.autopilot.android.VpnStatusUiTest
+  app.autopilot.android.UpdateStatusUiTest
+  app.autopilot.android.UpdateCacheRuntimeTest
+  app.autopilot.android.ReachabilityRuntimeTest
+  app.autopilot.android.ProductParityUiTest
+  app.autopilot.android.NetworkTelemetryRuntimeTest
+  app.autopilot.android.V1SubscriptionNativeRuntimeTest
+  app.autopilot.android.V1SubscriptionUiTest
+  app.autopilot.android.OneVpnIdentityRuntimeTest
+  app.autopilot.android.DashboardRuntimeTest
+  app.autopilot.android.InspectionSettingsRuntimeTest
+)
+printf -v selected_class_arg '%s,' "${selected_classes[@]}"
+selected_class_arg="${selected_class_arg%,}"
+node "$project/tools/source-fixtures.cjs" --inventory "$project" > "$results/source-fixtures.json"
+[[ "${GITHUB_ACTIONS:-}" == "true" && "$(uname -s)" == "Linux" ]] || { echo 'Require disposable hosted Linux emulator' >&2; exit 1; }
 adb wait-for-device
 adb logcat -c
 
 # Changing REQUEST_INSTALL_PACKAGES while instrumentation is alive kills its process.
 # Set fixture permissions on the disposable emulator before Gradle starts the runner.
-[[ "${GITHUB_ACTIONS:-}" == "true" && "$(uname -s)" == "Linux" ]] || { echo 'Require disposable hosted Linux emulator' >&2; exit 1; }
 mapfile -t devices < <(adb devices | awk 'NR>1 && NF {print $1 " " $2}')
 [[ "${#devices[@]}" -eq 1 && "${devices[0]}" =~ ^emulator-[0-9]+\ device$ ]] || { echo 'Require exactly one emulator and no physical device' >&2; exit 1; }
 serial="${devices[0]%% *}"
@@ -48,43 +71,35 @@ set +e
 gradle -p "$project" --no-daemon --console=plain \
   :app:connectedDebugAndroidTest \
   -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true \
-  -Pandroid.testInstrumentationRunnerArguments.class=app.autopilot.android.NativeCoreConfigTest,app.autopilot.android.UpdateDownloadRuntimeTest,app.autopilot.android.VpnStatusUiTest,app.autopilot.android.UpdateStatusUiTest,app.autopilot.android.UpdateCacheRuntimeTest,app.autopilot.android.ReachabilityRuntimeTest,app.autopilot.android.ProductParityUiTest,app.autopilot.android.NetworkTelemetryRuntimeTest,app.autopilot.android.V1SubscriptionNativeRuntimeTest,app.autopilot.android.V1SubscriptionUiTest,app.autopilot.android.OneVpnIdentityRuntimeTest \
+  "-Pandroid.testInstrumentationRunnerArguments.class=$selected_class_arg" \
   2>&1 | tee "$results/native-core-gradle.log"
 gradle_status=${PIPESTATUS[0]}
 set -e
 
 # A successful task with no selected instrumentation tests must never pass CI.
 set +e
-python3 - "$project" <<'PY' | tee "$results/junit-receipt.txt"
+python3 - "$project" "$selected_class_arg" <<'PY' | tee "$results/junit-receipt.txt"
 from pathlib import Path
 from collections import Counter
 import sys
+import re
 import xml.etree.ElementTree as ET
 
-root = Path(sys.argv[1]) / "app/build/outputs/androidTest-results/connected"
-selected = {
-    "app.autopilot.android.OneVpnIdentityRuntimeTest": {"actualAndroidBuildFieldsReachOnlyOwnedOneVpnLoginRefreshAndGetFixtures"},
-    "app.autopilot.android.V1SubscriptionNativeRuntimeTest": {"productionV1ProfilePreservesNativeFragmentation"},
-    "app.autopilot.android.V1SubscriptionUiTest": {"sharedProviderPasswordsAreMaskedAndCancelDoesNotSignIn", "subscriptionInputIsMaskedUnsavedAndClearedOnCancel", "subscriptionUrlAndNodesAreEncryptedWithDigitIdentifier"},
-    "app.autopilot.android.NativeCoreConfigTest": {"emptyProductionBaselineIsAcceptedByActualAndroidCore"},
-    "app.autopilot.android.UpdateDownloadRuntimeTest": {
-        "concurrentRangesPublishOnlyCompleteVerifiedBytes",
-        "interruptedPrefixesResumeAcrossDownloaderInstances",
-    },
-    "app.autopilot.android.VpnStatusUiTest": {"connectionProgressAndActiveNodeRenderTruthfully"},
-    "app.autopilot.android.UpdateStatusUiTest": {
-        "checkClicksRenderProgressErrorsAndReleaseActions",
-        "readyUpdateSkipsAutomaticChecksAndKeepsInstallEnabled",
-        "missingReadyApkInvalidatesCacheAndEnablesDownload",
-    },
-    "app.autopilot.android.UpdateCacheRuntimeTest": {"canonicalAliasCleanupKeepsCompleteApkAndLeavesResumeFiles"},
-    "app.autopilot.android.ReachabilityRuntimeTest": {"independentWatchdogBoundsRealConnectsWhileControllerIsBusy"},
-    "app.autopilot.android.ProductParityUiTest": {"sharedSettingsRoutingAndDiagnosticsHaveWorkingControls"},
-    "app.autopilot.android.NetworkTelemetryRuntimeTest": {
-        "pinnedNativeCountersMeasureAnActualLoopbackTransfer",
-        "actualDarkUiShowsMeasuredIdentityAndUnknownVersusRealCounters",
-    },
-}
+project = Path(sys.argv[1])
+root = project / "app/build/outputs/androidTest-results/connected"
+classes = sys.argv[2].split(',')
+if len(classes) != len(set(classes)) or not classes:
+    raise SystemExit('Invalid or duplicate selected instrumentation classes')
+selected = {}
+for classname in classes:
+    if not re.fullmatch(r'app\.autopilot\.android\.[A-Za-z][A-Za-z0-9]*Test', classname):
+        raise SystemExit('Unexpected selected instrumentation class')
+    source = project / 'app/src/androidTest/java' / (classname.replace('.', '/') + '.java')
+    text = re.sub(r'/\*.*?\*/|//[^\n]*', '', source.read_text(encoding='utf-8'), flags=re.S)
+    declarations = re.findall(r'@Test(?:\s*\([^)]*\))?\s+public\s+void\s+(\w+)\s*\(', text)
+    if not declarations or len(declarations) != len(set(declarations)) or len(declarations) != len(re.findall(r'@Test\b', text)):
+        raise SystemExit(f'Cannot exactly inventory selected instrumentation class {classname}')
+    selected[classname] = set(declarations)
 cases = []
 for report in root.rglob("*.xml"):
     tree = ET.parse(report)
@@ -118,7 +133,11 @@ if [[ "$xml_status" -ne 0 ]]; then exit "$xml_status"; fi
 # Retain the actual Activity image before standalone fixtures clear debug data.
 adb -s "$serial" exec-out run-as app.autopilot.android.debug cat files/network-telemetry-ui.png > "$results/network-telemetry-ui.png"
 adb -s "$serial" exec-out run-as app.autopilot.android.debug cat files/network-telemetry-device.png > "$results/network-telemetry-device.png"
-python3 - "$results/network-telemetry-ui.png" "$results/network-telemetry-device.png" <<'PY' | tee "$results/network-telemetry-ui-receipt.txt"
+dashboard_images=(dashboard-connection.png dashboard-nodes.png dashboard-routing.png dashboard-protection.png dashboard-accounts.png dashboard-settings.png dashboard-connection-history.png)
+for name in "${dashboard_images[@]}"; do
+  adb -s "$serial" exec-out run-as app.autopilot.android.debug cat "files/$name" > "$results/$name"
+done
+python3 - "$results/network-telemetry-ui.png" "$results/network-telemetry-device.png" "${dashboard_images[@]/#/$results/}" <<'PY' | tee "$results/network-telemetry-ui-receipt.txt"
 from pathlib import Path
 import struct
 import sys
@@ -130,9 +149,11 @@ for name in sys.argv[1:]:
     assert header[:8] == b'\x89PNG\r\n\x1a\n' and header[12:16] == b'IHDR', 'Telemetry screenshot is not PNG'
     width, height = struct.unpack('>II', header[16:24])
     assert 16 <= width <= 8192 and 16 <= height <= 8192, 'Telemetry screenshot dimensions outside bound'
-    print(f'ANDROID_TELEMETRY_UI_IMAGE_RECEIPT png=true width={width} height={height} bounded=true file={image.name}')
+    kind = 'DASHBOARD' if image.name.startswith('dashboard-') else 'TELEMETRY'
+    print(f'ANDROID_{kind}_UI_IMAGE_RECEIPT png=true width={width} height={height} bounded=true file={image.name}')
 PY
 node "$project/tools/ci-update-route-check.cjs" "$project" 2>&1 | tee "$results/update-https-runner.log"
+node "$project/tools/ci-route-inspector-check.cjs" "$project" 2>&1 | tee "$results/route-inspector-runner.log"
 node "$project/tools/ci-tunnel-check.cjs" "$project" 2>&1 | tee "$results/tunnel-runner.log"
 node "$project/tools/ci-discovery-check.cjs" "$project" 2>&1 | tee "$results/discovery-runner.log"
 node "$project/tools/ci-stream-promotion-check.cjs" "$project" 2>&1 | tee "$results/stream-promotion-runner.log"
