@@ -676,6 +676,7 @@ public sealed class RestrictedLaunchRecord {
     public bool ExplicitHandleList;
     public bool FailureTerminationVerified;
     public string FailureCode;
+    public Dictionary<string, object> DesktopProof;
 }
 public static class RestrictedBackend {
     [StructLayout(LayoutKind.Sequential)] struct SidAndAttributes { public IntPtr Sid; public uint Attributes; }
@@ -700,9 +701,143 @@ public static class RestrictedBackend {
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr process, uint code);
     [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string text, uint revision, out IntPtr descriptor, out uint bytes);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr value);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateWindowStationW(string name, uint flags, uint access, ref SecurityAttributes security);
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateDesktopExW(string name, IntPtr device, IntPtr mode, uint flags, uint access, ref SecurityAttributes security, uint heapKilobytes, IntPtr reserved);
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr GetProcessWindowStation();
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SetProcessWindowStation(IntPtr station);
+    [DllImport("user32.dll", SetLastError = true)] static extern IntPtr GetThreadDesktop(uint thread);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool SetThreadDesktop(IntPtr desktop);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool CloseWindowStation(IntPtr station);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool GetUserObjectInformationW(IntPtr handle, int index, IntPtr information, uint length, out uint needed);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool GetUserObjectSecurity(IntPtr handle, ref uint information, [Out] byte[] descriptor, uint length, out uint needed);
     static readonly ConcurrentDictionary<int, RestrictedLaunchRecord> launches = new ConcurrentDictionary<int, RestrictedLaunchRecord>();
     public static RestrictedLaunchRecord LastFailedLaunch { get; private set; }
     public static RestrictedLaunchRecord Launch(int pid) { if (!launches.TryGetValue(pid, out RestrictedLaunchRecord value)) throw new IOException("OWNED_LAUNCH_RECORD_MISSING"); return value; }
+    sealed class OwnedDesktopState {
+        public IntPtr Station, Desktop;
+        public string StationName, DesktopName;
+        public bool ParentStationRestored, ParentThreadRestored, Closed;
+        public readonly Dictionary<string, object> Proof = new Dictionary<string, object>();
+    }
+    static readonly object desktopLock = new object();
+    static OwnedDesktopState ownedDesktop;
+    const uint StationAccess = 0x000f037f, DesktopAccess = 0x000f01ff;
+    static string Digest(byte[] bytes) { using (var sha = System.Security.Cryptography.SHA256.Create()) return String.Concat(sha.ComputeHash(bytes).Select(item => item.ToString("x2"))); }
+    static string UserSid(IntPtr token) {
+        int size; GetTokenInformation(token, 1, IntPtr.Zero, 0, out size);
+        if (size < 8 || size > 65536) throw new IOException("OWNED_DESKTOP_USER_BOUND");
+        IntPtr bytes = Marshal.AllocHGlobal(size);
+        try { if (!GetTokenInformation(token, 1, bytes, size, out size)) throw new IOException("OWNED_DESKTOP_USER_QUERY_" + Marshal.GetLastWin32Error()); return new SecurityIdentifier(Marshal.ReadIntPtr(bytes)).Value; }
+        finally { Marshal.FreeHGlobal(bytes); }
+    }
+    static IntPtr ObjectDescriptor(string sid, uint access) {
+        var principals = new HashSet<string>(new[] { sid, "S-1-5-18", "S-1-5-32-544" }, StringComparer.Ordinal);
+        string descriptor = "D:P" + String.Concat(principals.Select(item => "(A;;0x" + access.ToString("x8") + ";;;" + item + ")")) + "S:P(ML;;NW;;;ME)";
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(descriptor, 1, out IntPtr value, out uint bytes)) throw new IOException("OWNED_DESKTOP_SD_CREATE_" + Marshal.GetLastWin32Error());
+        return value;
+    }
+    static string ObjectName(IntPtr handle) {
+        IntPtr bytes = Marshal.AllocHGlobal(512);
+        try { if (!GetUserObjectInformationW(handle, 2, bytes, 512, out uint needed) || needed < 2 || needed > 512) throw new IOException("OWNED_DESKTOP_NAME_QUERY_" + Marshal.GetLastWin32Error()); return Marshal.PtrToStringUni(bytes); }
+        finally { Marshal.FreeHGlobal(bytes); }
+    }
+    static void VerifyAcl(byte[] descriptor, int offset, HashSet<string> principals, uint mask, byte type) {
+        if (offset < 20 || offset + 8 > descriptor.Length) throw new IOException("OWNED_DESKTOP_ACL_HEADER");
+        int size = BitConverter.ToUInt16(descriptor, offset + 2), count = BitConverter.ToUInt16(descriptor, offset + 4), at = offset + 8;
+        if (size < 8 || offset + size > descriptor.Length || count != principals.Count) throw new IOException("OWNED_DESKTOP_ACL_BOUND");
+        var observed = new HashSet<string>(StringComparer.Ordinal);
+        for (int index = 0; index < count; index++) {
+            if (at + 16 > offset + size) throw new IOException("OWNED_DESKTOP_ACE_BOUND");
+            int aceBytes = BitConverter.ToUInt16(descriptor, at + 2);
+            if (aceBytes < 16 || at + aceBytes > offset + size || descriptor[at] != type || descriptor[at + 1] != 0 || BitConverter.ToUInt32(descriptor, at + 4) != mask) throw new IOException("OWNED_DESKTOP_ACE_POLICY");
+            var sid = new SecurityIdentifier(descriptor, at + 8);
+            if (sid.BinaryLength != aceBytes - 8 || !principals.Contains(sid.Value) || !observed.Add(sid.Value)) throw new IOException("OWNED_DESKTOP_ACE_PRINCIPAL");
+            at += aceBytes;
+        }
+        if (at != offset + size || !observed.SetEquals(principals)) throw new IOException("OWNED_DESKTOP_ACL_TRAILING");
+    }
+    static Dictionary<string, object> VerifyObject(IntPtr handle, string expectedName, string sid, uint mask, bool station) {
+        if (!String.Equals(ObjectName(handle), expectedName, StringComparison.Ordinal)) throw new IOException("OWNED_DESKTOP_IDENTITY");
+        // LABEL_SECURITY_INFORMATION explicitly requests the Medium mandatory
+        // label; audit SACL contents or existing-object descriptors are never read.
+        uint information = 0x14, needed; GetUserObjectSecurity(handle, ref information, null, 0, out needed);
+        if (needed < 20 || needed > 65536) throw new IOException("OWNED_DESKTOP_SECURITY_BOUND_" + Marshal.GetLastWin32Error());
+        var bytes = new byte[needed];
+        if (!GetUserObjectSecurity(handle, ref information, bytes, (uint)bytes.Length, out needed) || needed > bytes.Length) throw new IOException("OWNED_DESKTOP_SECURITY_QUERY_" + Marshal.GetLastWin32Error());
+        ushort control = BitConverter.ToUInt16(bytes, 2);
+        if ((control & 0x8014) != 0x8014) throw new IOException("OWNED_DESKTOP_SECURITY_PRESENT");
+        int dacl = BitConverter.ToInt32(bytes, 16), label = BitConverter.ToInt32(bytes, 12);
+        VerifyAcl(bytes, dacl, new HashSet<string>(new[] { sid, "S-1-5-18", "S-1-5-32-544" }, StringComparer.Ordinal), mask, 0);
+        VerifyAcl(bytes, label, new HashSet<string>(new[] { "S-1-16-8192" }, StringComparer.Ordinal), 1, 0x11);
+        bool noninteractive = true;
+        if (station) {
+            IntPtr flags = Marshal.AllocHGlobal(12);
+            try { if (!GetUserObjectInformationW(handle, 1, flags, 12, out needed) || needed != 12) throw new IOException("OWNED_STATION_FLAGS_QUERY_" + Marshal.GetLastWin32Error()); noninteractive = (Marshal.ReadInt32(flags, 8) & 1) == 0; }
+            finally { Marshal.FreeHGlobal(flags); }
+            if (!noninteractive) throw new IOException("OWNED_STATION_INTERACTIVE");
+        }
+        return new Dictionary<string, object> { {"name", expectedName}, {"identityVerified", true}, {"allowOnlyCurrentUserSystemAdministrators", true}, {"daclSha256", Digest(bytes.Skip(dacl).Take(BitConverter.ToUInt16(bytes, dacl + 2)).ToArray())}, {"labelSha256", Digest(bytes.Skip(label).Take(BitConverter.ToUInt16(bytes, label + 2)).ToArray())}, {"mandatoryIntegrityRid", 8192}, {"noWriteUp", true}, {"daclProtected", (control & 0x1000) != 0}, {"noninteractive", noninteractive}, {"existingObjectsReadOrModified", false} };
+    }
+    public static Dictionary<string, object> OwnedDesktopProof() {
+        lock (desktopLock) { return ownedDesktop == null ? new Dictionary<string, object> {{"state", "not-created"}} : new Dictionary<string, object>(ownedDesktop.Proof); }
+    }
+    static string EnsureOwnedDesktop(IntPtr token) {
+        lock (desktopLock) {
+            if (ownedDesktop != null) {
+                if (ownedDesktop.Closed || ownedDesktop.Station == IntPtr.Zero || ownedDesktop.Desktop == IntPtr.Zero || !ownedDesktop.ParentStationRestored || !ownedDesktop.ParentThreadRestored || !ownedDesktop.Proof.ContainsKey("desktop")) throw new IOException("OWNED_DESKTOP_NOT_READY");
+                return ownedDesktop.StationName + "\\" + ownedDesktop.DesktopName;
+            }
+            string sid = UserSid(token), nonce = Guid.NewGuid().ToString("N");
+            var state = new OwnedDesktopState { StationName = "APfixture" + nonce, DesktopName = "APdesktop" + nonce };
+            ownedDesktop = state;
+            state.Proof["state"] = "creating"; state.Proof["currentUserSidSha256"] = Digest(Encoding.UTF8.GetBytes(sid));
+            IntPtr parentStation = GetProcessWindowStation(), parentThread = GetThreadDesktop(GetCurrentThreadId()), stationSd = IntPtr.Zero, desktopSd = IntPtr.Zero;
+            if (parentStation == IntPtr.Zero || parentThread == IntPtr.Zero) throw new IOException("OWNED_DESKTOP_PARENT_QUERY_" + Marshal.GetLastWin32Error());
+            try {
+                stationSd = ObjectDescriptor(sid, StationAccess); desktopSd = ObjectDescriptor(sid, DesktopAccess);
+                var security = new SecurityAttributes { Length = Marshal.SizeOf<SecurityAttributes>(), Descriptor = stationSd, Inherit = false };
+                // CWF_CREATE_ONLY refuses a pre-existing name; never edit WinSta0
+                // or another process's/default station or desktop security.
+                state.Station = CreateWindowStationW(state.StationName, 1, StationAccess, ref security);
+                if (state.Station == IntPtr.Zero) throw new IOException("OWNED_STATION_CREATE_" + Marshal.GetLastWin32Error());
+                state.Proof["station"] = VerifyObject(state.Station, state.StationName, sid, StationAccess, true);
+                if (GetProcessWindowStation() != state.Station && !SetProcessWindowStation(state.Station)) throw new IOException("OWNED_STATION_SELECT_" + Marshal.GetLastWin32Error());
+                security.Descriptor = desktopSd;
+                state.Desktop = CreateDesktopExW(state.DesktopName, IntPtr.Zero, IntPtr.Zero, 0, DesktopAccess, ref security, 512, IntPtr.Zero);
+                if (state.Desktop == IntPtr.Zero) throw new IOException("OWNED_DESKTOP_CREATE_" + Marshal.GetLastWin32Error());
+                state.Proof["desktop"] = VerifyObject(state.Desktop, state.DesktopName, sid, DesktopAccess, false);
+            } finally {
+                try {
+                    if (GetProcessWindowStation() != parentStation && !SetProcessWindowStation(parentStation)) throw new IOException("OWNED_STATION_PARENT_RESTORE_" + Marshal.GetLastWin32Error());
+                    state.ParentStationRestored = GetProcessWindowStation() == parentStation;
+                    if (GetThreadDesktop(GetCurrentThreadId()) != parentThread && !SetThreadDesktop(parentThread)) throw new IOException("OWNED_DESKTOP_PARENT_RESTORE_" + Marshal.GetLastWin32Error());
+                    state.ParentThreadRestored = GetThreadDesktop(GetCurrentThreadId()) == parentThread;
+                    if (!state.ParentStationRestored || !state.ParentThreadRestored) throw new IOException("OWNED_DESKTOP_PARENT_RESTORE_UNVERIFIED");
+                } finally {
+                    state.Proof["parentStationRestored"] = state.ParentStationRestored; state.Proof["parentThreadRestored"] = state.ParentThreadRestored;
+                    if (stationSd != IntPtr.Zero) LocalFree(stationSd); if (desktopSd != IntPtr.Zero) LocalFree(desktopSd);
+                }
+            }
+            state.Proof["state"] = "ready"; state.Proof["ownedHandlesInherited"] = false; state.Proof["existingAclOrLabelModified"] = false;
+            return state.StationName + "\\" + state.DesktopName;
+        }
+    }
+    public static Dictionary<string, object> CloseOwnedDesktop() {
+        lock (desktopLock) {
+            if (ownedDesktop == null) return new Dictionary<string, object> {{"state", "not-created"}, {"closed", true}};
+            if (ownedDesktop.Closed) return new Dictionary<string, object>(ownedDesktop.Proof);
+            foreach (RestrictedLaunchRecord record in launches.Values) if (record.Process != null ? !record.Process.HasExited : !record.FailureTerminationVerified) throw new IOException("OWNED_DESKTOP_CHILDREN_STILL_ACTIVE");
+            if ((ownedDesktop.Station != IntPtr.Zero || ownedDesktop.Desktop != IntPtr.Zero) && (!ownedDesktop.ParentStationRestored || !ownedDesktop.ParentThreadRestored)) throw new IOException("OWNED_DESKTOP_PARENT_RESTORE_PENDING");
+            if (ownedDesktop.Desktop != IntPtr.Zero) { if (!CloseDesktop(ownedDesktop.Desktop)) throw new IOException("OWNED_DESKTOP_CLOSE_" + Marshal.GetLastWin32Error()); ownedDesktop.Desktop = IntPtr.Zero; }
+            if (ownedDesktop.Station != IntPtr.Zero) { if (!CloseWindowStation(ownedDesktop.Station)) throw new IOException("OWNED_STATION_CLOSE_" + Marshal.GetLastWin32Error()); ownedDesktop.Station = IntPtr.Zero; }
+            ownedDesktop.Closed = true; ownedDesktop.Proof["state"] = "closed"; ownedDesktop.Proof["closed"] = true; ownedDesktop.Proof["allTrackedChildrenExitedBeforeClose"] = true;
+            return new Dictionary<string, object>(ownedDesktop.Proof);
+        }
+    }
     static IntPtr Sid(string text) { var sid = new SecurityIdentifier(text); byte[] bytes = new byte[sid.BinaryLength]; sid.GetBinaryForm(bytes, 0); IntPtr result = Marshal.AllocHGlobal(bytes.Length); Marshal.Copy(bytes, 0, result, bytes.Length); return result; }
     static string OutputPath(string path, string directory, string name) {
         string expected = Path.Combine(Path.GetFullPath(directory), name);
@@ -740,6 +875,8 @@ public static class RestrictedBackend {
             foreach (string key in new[] { "SystemRoot", "WINDIR", "PATH", "USERPROFILE", "APPDATA", "LOCALAPPDATA" }) { string value = Environment.GetEnvironmentVariable(key); if (!String.IsNullOrEmpty(value)) env[key] = value; }
             env["TEMP"] = directory; env["TMP"] = directory; env["SKIP_SYSTEM_IPV6_CHECK"] = "1";
             string block = String.Join("\0", env.Select(pair => pair.Key + "=" + pair.Value)) + "\0\0"; environment = Marshal.StringToHGlobalUni(block);
+            record.Stage = "owned-noninteractive-desktop";
+            string ownedDesktopName = EnsureOwnedDesktop(original); record.DesktopProof = OwnedDesktopProof();
             record.Stage = "owned-output-handles";
             record.Stdout = Capture(stdoutPath, ref stdoutWrite); record.Stderr = Capture(stderrPath, ref stderrWrite);
             var security = new SecurityAttributes { Length = Marshal.SizeOf<SecurityAttributes>(), Inherit = true };
@@ -752,7 +889,7 @@ public static class RestrictedBackend {
             attributesInitialized = true; handleValues = Marshal.AllocHGlobal(IntPtr.Size * 3);
             Marshal.Copy(new[] { input, stdoutWrite, stderrWrite }, 0, handleValues, 3);
             if (!UpdateProcThreadAttribute(attributes, 0, new IntPtr(0x20002), handleValues, new IntPtr(IntPtr.Size * 3), IntPtr.Zero, IntPtr.Zero)) throw new IOException("OWNED_HANDLE_LIST_UPDATE_" + Marshal.GetLastWin32Error());
-            var startup = new StartupEx { Startup = new Startup { cb = Marshal.SizeOf<StartupEx>(), flags = 0x100, input = input, output = stdoutWrite, error = stderrWrite }, Attributes = attributes };
+            var startup = new StartupEx { Startup = new Startup { cb = Marshal.SizeOf<StartupEx>(), flags = 0x100, desktop = ownedDesktopName, input = input, output = stdoutWrite, error = stderrWrite }, Attributes = attributes };
             string command = "\"" + executable + "\" -d \"" + directory + "\" -f \"" + configuration + "\"";
             record.Stage = "create-restricted-suspended";
             // Explicit HANDLE_LIST plus bInheritHandles=true restrict inheritance
@@ -772,6 +909,7 @@ public static class RestrictedBackend {
             record.Stage = "launched"; return process;
         } catch (Exception error) {
             LastFailedLaunch = record;
+            record.DesktopProof = OwnedDesktopProof();
             record.FailureCode = System.Text.RegularExpressions.Regex.IsMatch(error.Message, "^[A-Z][A-Z0-9_]{1,100}$") ? error.Message : "RESTRICTED_LAUNCH_" + error.GetType().Name.ToUpperInvariant();
             if (result.process != IntPtr.Zero) {
                 // This is the exact process handle returned by our own suspended
@@ -828,7 +966,7 @@ $receipt = [ordered]@{
     startedAt = [DateTime]::UtcNow.ToString('o'); nativePins = $pins
     defaultRouteCoverage = $false; systemResolverCoverage = $false; productionServiceCoverage = $false
     realProviderCoverage = $false; rebootCoverage = $false; hostNicDnsWritten = $false
-    stages = @(); children = @(); cleanup = @(); errors = @(); certificate = $null
+    stages = @(); children = @(); cleanup = @(); errors = @(); certificate = $null; ownedDesktopCleanup = $null
 }
 $ownedChildren = [Collections.Generic.List[object]]::new()
 $ownedAdapters = [Collections.Generic.List[object]]::new()
@@ -879,7 +1017,7 @@ function Start-PinnedChild([string]$Phase, [string]$Executable, [string]$Directo
     $ownedChildren.Add($child)
     if(-not $receipt.Contains('children')){$receipt['children']=@()}
     $receipt.children+=$diagnostic
-    if($null -ne $launch){$diagnostic['suspendedIdentityRecorded']=$launch.SuspendedIdentityRecorded;$diagnostic['explicitOwnedHandleList']=$launch.ExplicitHandleList}
+    if($null -ne $launch){$diagnostic['suspendedIdentityRecorded']=$launch.SuspendedIdentityRecorded;$diagnostic['explicitOwnedHandleList']=$launch.ExplicitHandleList;$diagnostic['ownedNoninteractiveDesktop']=$launch.DesktopProof}
     if($null -ne $launchError){
         $child.StartupStage=$launch.Stage;$diagnostic['launchFailureCode']=$launch.FailureCode;$diagnostic['launchFailureTerminationVerified']=$launch.FailureTerminationVerified
         Save-ChildDiagnostics $child
@@ -1294,6 +1432,14 @@ public static class FixtureProfileMain {
 finally{
     if($null -ne $stream){try{$stream.Dispose()}catch{$receipt.errors+='stream cleanup failed';$receipt.status='FAILED'}}
     foreach($child in $ownedChildren){try{Stop-PinnedChild $child}catch{$receipt.errors+='owned child cleanup failed';$receipt.status='FAILED'}}
+    if($null -ne ('RestrictedBackend' -as [type])){
+        try{$receipt.ownedDesktopCleanup=[RestrictedBackend]::CloseOwnedDesktop()}
+        catch{
+            $code='OWNED_DESKTOP_CLEANUP_UNVERIFIED';$exception=$_.Exception
+            while($null -ne $exception){if($exception.Message -cmatch '^OWNED_[A-Z0-9_]{1,100}$'){$code=$exception.Message;break};$exception=$exception.InnerException}
+            $receipt.ownedDesktopCleanup=[ordered]@{state='failed';code=$code};$receipt.errors+='owned noninteractive desktop cleanup failed';$receipt.status='FAILED'
+        }
+    }
     foreach($adapter in $ownedAdapters){try{if(@(Get-NetAdapter -IncludeHidden | Where-Object {[string]$_.InterfaceGuid -eq $adapter.Guid}).Count -or @(Get-NetRoute -PolicyStore ActiveStore | Where-Object InterfaceIndex -eq $adapter.Index).Count){$receipt.errors+='residual owned TUN adapter/routes';$receipt.status='FAILED'}}catch{$receipt.errors+='owned adapter cleanup observation failed';$receipt.status='FAILED'}}
     if($null -ne $fixture){try{$fixture.Dispose()}catch{$receipt.errors+='fixture socket/task cleanup failed';$receipt.status='FAILED'};Write-Json 'fixture.json' @{tcpHits=$fixture.TcpHits.ToArray();udpHits=$fixture.UdpHits.ToArray();dnsHits=$fixture.DnsHits.ToArray();socksHits=$fixture.SocksHits.ToArray();deniedBackgroundConnections=$fixture.DeniedBackgroundConnections;deniedBackgroundDns=$fixture.DeniedBackgroundDns;errors=$fixture.Errors.ToArray()}}
     if($null -ne $api){$api.Dispose()}
