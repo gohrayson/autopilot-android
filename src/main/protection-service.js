@@ -11,6 +11,8 @@ const { SHIELD_SCOPES } = require('./protection/model');
 const PROTOCOL_VERSION = 1, SERVICE_VERSION = '1.0.0';
 const SERVICE_STATES = Object.freeze(['missing', 'stopped', 'ready', 'outdated', 'unavailable']);
 const LAUNCH_KEYS = Object.freeze(['mode', 'nonce', 'directory', 'shieldScope', 'parentPid', 'parentTicks', 'outputIdentity', 'controlIdentity', 'protectedAddresses']);
+const SYSTEM_MODULES = Object.freeze(['Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Management']);
+const SYSTEM_MODULE_PRELUDE = SYSTEM_MODULES.map(name => `Import-Module ($PSHOME+'\\Modules\\${name}\\${name}.psd1') -ErrorAction Stop;`).join('');
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 class ProtectionServiceError extends Error {
@@ -18,10 +20,18 @@ class ProtectionServiceError extends Error {
     : code === 'SERVICE_PAYLOAD_OUTDATED' ? 'The protected Windows component needs an administrator-approved update.'
       : 'The protected Windows component could not be verified.'); this.code = code; this.name = 'ProtectionServiceError'; }
 }
+function quoteWindowsArgument(value) {
+  if (!value.length) return '""';
+  if (!/[ \t"]/.test(value)) return value;
+  return '"' + value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1') + '"';
+}
+function serializedWindowsCommandLength(executable, args) { return [executable, ...args].map(quoteWindowsArgument).join(' ').length + 1; }
 function runServicePowerShell(script, { plain = false, timeoutMs = 12000 } = {}) {
   if (typeof script !== 'string' || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000) return Promise.reject(new TypeError('Invalid protected component command'));
   const ps = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
-  return new Promise((resolve, reject) => execFile(ps, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', plain ? '-Command' : '-EncodedCommand', plain ? script : Buffer.from(script, 'utf16le').toString('base64')],
+  const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', plain ? '-Command' : '-EncodedCommand', plain ? script : Buffer.from(script, 'utf16le').toString('base64')];
+  if (serializedWindowsCommandLength(ps, args) > 32767) return Promise.reject(new ProtectionServiceError('SERVICE_COMMAND_SIZE'));
+  return new Promise((resolve, reject) => execFile(ps, args,
     { windowsHide: true, timeout: timeoutMs, encoding: 'utf8', maxBuffer: 1024 * 1024 }, (error, stdout) => error ? reject(new ProtectionServiceError(plain ? 'SERVICE_LAUNCH_UNCERTAIN' : 'SERVICE_IO_FAILED')) : resolve(stdout)));
 }
 function sidIdentity(value) {
@@ -53,7 +63,7 @@ function gzipLoader(source, suffix = '') {
 }
 function clientScript(source, data) {
   const b64 = Buffer.from(JSON.stringify(data), 'utf8').toString('base64');
-  return `$ErrorActionPreference='Stop';${gzipLoader(source)}$c=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'))|ConvertFrom-Json;try{` +
+  return `$ErrorActionPreference='Stop';${SYSTEM_MODULE_PRELUDE}${gzipLoader(source)}$c=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'))|ConvertFrom-Json;try{` +
     `if($c.action -eq 'identity'){@{sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;parentTicks=[string](Get-Process -Id ([int]$c.parentPid)).StartTime.ToUniversalTime().Ticks}|ConvertTo-Json -Compress}` +
     `elseif($c.action -eq 'prepare'){[AutopilotProtectionClient]::PrepareSetup([string]$c.directory,[int]$c.parentPid,[string]$c.parentTicks,[string]$c.serviceHash,[int]$c.serviceSize,[string]$c.collectorHash,[int]$c.collectorSize)|ConvertTo-Json -Compress}` +
     `elseif($c.action -eq 'query'){$q=[AutopilotProtectionClient]::Query([string]$c.serviceName,[bool]$c.wake);@{installed=($q[0] -eq 1);serviceState=$q[1];pid=$q[2]}|ConvertTo-Json -Compress}` +
@@ -62,10 +72,10 @@ function clientScript(source, data) {
 }
 function setupLauncher(source, config) {
   const data = Buffer.from(JSON.stringify(config), 'utf8').toString('base64');
-  const child = gzipLoader(source, `& ([scriptblock]::Create($s)) -ConfigBase64 '${data}'`);
+  const child = SYSTEM_MODULE_PRELUDE + gzipLoader(source, `& ([scriptblock]::Create($s)) -ConfigBase64 '${data}'`);
   const encoded = Buffer.from(child, 'utf16le').toString('base64');
   if (encoded.length > 29000) throw new ProtectionServiceError('SERVICE_SETUP_PAYLOAD_SIZE');
-  const parent = gzipLoader(child, '$child=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($s));') +
+  const parent = SYSTEM_MODULE_PRELUDE + gzipLoader(child, '$child=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($s));') +
     `try{$p=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',$child) -PassThru;@{launched=$true;pid=$p.Id}|ConvertTo-Json -Compress}` +
     `catch{$e=$_.Exception;$denied=$false;while($e){if($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223){$denied=$true};$e=$e.InnerException};@{launched=$false;denied=$denied;uncertain=(!$denied)}|ConvertTo-Json -Compress}`;
   if (parent.length > 29000) throw new ProtectionServiceError('SERVICE_SETUP_PAYLOAD_SIZE');
@@ -185,4 +195,4 @@ class ProtectionService {
 }
 
 module.exports = { ProtectionService, createProtectionService: options => new ProtectionService(options), ProtectionServiceError,
-  PROTOCOL_VERSION, SERVICE_VERSION, SERVICE_STATES, LAUNCH_KEYS, sidIdentity, validateLaunch, manifest, clientScript, setupLauncher, runServicePowerShell };
+  PROTOCOL_VERSION, SERVICE_VERSION, SERVICE_STATES, LAUNCH_KEYS, SYSTEM_MODULES, SYSTEM_MODULE_PRELUDE, serializedWindowsCommandLength, quoteWindowsArgument, sidIdentity, validateLaunch, manifest, clientScript, setupLauncher, runServicePowerShell };

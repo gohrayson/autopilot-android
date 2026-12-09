@@ -142,6 +142,10 @@ try {
   Assert-Parent
   Start-Service -Name $cfg.serviceName -ErrorAction Stop
   $service=Get-Service -Name $cfg.serviceName;$service.WaitForStatus('Running',[TimeSpan]::FromSeconds(20))
+  # COMPLETE is the handoff to ordinary session preparation. Retire all setup
+  # ancestor/payload pins first; retain the exact receipt handle and setup mutex.
+  # No further path-dependent privileged operation follows this boundary.
+  foreach($pin in $pins){$pin.Dispose()};$pins.Clear()
   Publish-Result $receipt @{state='complete';stage='complete';code='SERVICE_SETUP_COMPLETE'}
 } catch {
   $code=$(if($_.Exception.Message -cmatch '^[A-Z][A-Z0-9_]{1,70}$'){$_.Exception.Message}else{'SERVICE_SETUP_FAILED'})

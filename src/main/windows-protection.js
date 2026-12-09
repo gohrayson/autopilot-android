@@ -8,6 +8,7 @@ const { EventEmitter } = require('node:events');
 const { execFile } = require('node:child_process');
 const { fetch: defaultFetch, ProxyAgent } = require('undici');
 const { runPowerShell, parseJsonOutput } = require('./sysproxy');
+const { SYSTEM_MODULE_PRELUDE } = require('./protection-service');
 const model = require('./protection/model');
 const { readPreferences, writePreferences, DEFAULT_PREFERENCES, PREFERENCE_FIELDS, validatePreferencePatch } = require('./protection/preferences');
 
@@ -32,7 +33,7 @@ function collectorScript(config) {
     const helper = zlib.gzipSync(fs.readFileSync(PREPARATION_CLIENT)).toString('base64');
     preparation = `$b=[Convert]::FromBase64String('${helper}');$m=New-Object IO.MemoryStream(,$b);$g=New-Object IO.Compression.GZipStream($m,[IO.Compression.CompressionMode]::Decompress);$r=New-Object IO.StreamReader($g,[Text.Encoding]::UTF8);$s=$r.ReadToEnd();$r.Dispose();$g.Dispose();$m.Dispose();Add-Type -TypeDefinition $s;`;
   }
-  return preparation + `$b=[Convert]::FromBase64String('${compressed}');$m=New-Object IO.MemoryStream(,$b);$g=New-Object IO.Compression.GZipStream($m,[IO.Compression.CompressionMode]::Decompress);$r=New-Object IO.StreamReader($g,[Text.Encoding]::UTF8);$s=$r.ReadToEnd();$r.Dispose();$g.Dispose();$m.Dispose();& ([scriptblock]::Create($s)) -ConfigBase64 '${b64}'`;
+  return SYSTEM_MODULE_PRELUDE + preparation + `$b=[Convert]::FromBase64String('${compressed}');$m=New-Object IO.MemoryStream(,$b);$g=New-Object IO.Compression.GZipStream($m,[IO.Compression.CompressionMode]::Decompress);$r=New-Object IO.StreamReader($g,[Text.Encoding]::UTF8);$s=$r.ReadToEnd();$r.Dispose();$g.Dispose();$m.Dispose();& ([scriptblock]::Create($s)) -ConfigBase64 '${b64}'`;
 }
 
 function launchScript(config) {
@@ -42,7 +43,7 @@ function launchScript(config) {
   // UTF-16/base64 child command inside another EncodedCommand exceeds CreateProcess'
   // 32K command-line limit even though the collector itself is small.
   const zipped = zlib.gzipSync(Buffer.from(source, 'utf8')).toString('base64');
-  const script = `$ErrorActionPreference='Stop';$b=[Convert]::FromBase64String('${zipped}');$m=New-Object IO.MemoryStream(,$b);$g=New-Object IO.Compression.GZipStream($m,[IO.Compression.CompressionMode]::Decompress);$r=New-Object IO.StreamReader($g,[Text.Encoding]::UTF8);$s=$r.ReadToEnd();$r.Dispose();$g.Dispose();$m.Dispose();$child='"'+$s+'"';try{$p=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command',$child) -PassThru;@{launched=$true;pid=$p.Id}|ConvertTo-Json -Compress}catch{$e=$_.Exception;$denied=$false;while($e){if($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223){$denied=$true};$e=$e.InnerException};@{launched=$false;denied=$denied;uncertain=(!$denied)}|ConvertTo-Json -Compress}`;
+  const script = `$ErrorActionPreference='Stop';${SYSTEM_MODULE_PRELUDE}$b=[Convert]::FromBase64String('${zipped}');$m=New-Object IO.MemoryStream(,$b);$g=New-Object IO.Compression.GZipStream($m,[IO.Compression.CompressionMode]::Decompress);$r=New-Object IO.StreamReader($g,[Text.Encoding]::UTF8);$s=$r.ReadToEnd();$r.Dispose();$g.Dispose();$m.Dispose();$child='"'+$s+'"';try{$p=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-Command',$child) -PassThru;@{launched=$true;pid=$p.Id}|ConvertTo-Json -Compress}catch{$e=$_.Exception;$denied=$false;while($e){if($e -is [ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223){$denied=$true};$e=$e.InnerException};@{launched=$false;denied=$denied;uncertain=(!$denied)}|ConvertTo-Json -Compress}`;
   if (script.length > 24000) throw new Error('Protection UAC payload exceeds Windows command line limit');
   return script;
 }
