@@ -167,12 +167,23 @@ public final class UpdateUpgradeProbe extends Instrumentation {
         for(int scrolls=0;scrolls<=8&&SystemClock.elapsedRealtime()<until;scrolls++){
             awaitUiIdle();AccessibilityNodeInfo root=ui.getRootInActiveWindow();
             if(root==null||!PACKAGE.equals(String.valueOf(root.getPackageName())))return false;
-            AccessibilityNodeInfo status=find(root,expected,false);
-            if(status!=null&&status.refresh()&&expected.equals(String.valueOf(status.getText())))return true;
+            AccessibilityNodeInfo status=findReadySummary(root,expected,0);
+            if(status!=null&&status.refresh()&&status.isVisibleToUser()&&exactReadyLine(status.getText(),expected))return true;
             AccessibilityNodeInfo scroll=byClass(root,"android.widget.ScrollView",0);
             if(scroll==null||!scroll.refresh()||!scroll.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))return false;
         }
         return false;
+    }
+    private static boolean exactReadyLine(CharSequence value,String expected){
+        if(value==null)return false;
+        for(String line:value.toString().split("\\r?\\n",-1))if(expected.equals(line))return true;
+        return false;
+    }
+    private static AccessibilityNodeInfo findReadySummary(AccessibilityNodeInfo node,String expected,int depth){
+        if(node==null||depth>32)return null;
+        if(node.isVisibleToUser()&&exactReadyLine(node.getText(),expected))return node;
+        for(int i=0;i<node.getChildCount()&&i<256;i++){AccessibilityNodeInfo found=findReadySummary(node.getChild(i),expected,depth+1);if(found!=null)return found;}
+        return null;
     }
     private void tapText(String text,long timeout)throws Exception{tapSelector(text,false,timeout);}
     private void tapDescription(String text,long timeout)throws Exception{tapSelector(text,true,timeout);}
