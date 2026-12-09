@@ -35,10 +35,12 @@ function safe(value){return Object.fromEntries(['state','code','checkedAt','desi
 function save(name,value){fs.writeFileSync(path.join(work,name),JSON.stringify(value));}
 function diagnosticTail(raw){let text=String(raw||'');text=text.replace(/#< CLIXML\s*/g,'').replace(/<S S="Error">([^<]*)<\/S>/g,(_,line)=>line.replace(/_x([a-f0-9]{4})_/gi,(_,hex)=>String.fromCharCode(parseInt(hex,16)))).replace(/<[^>]*>/g,'');text=text.replace(/[a-z]:[\\/][^\r\n"<>]*/gi,'<path>').replace(/\\\\[^\r\n"<>]+/g,'<path>').replace(/https?:\/\/[^\s"<>]+/gi,'<url>').replace(/(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})/g,'<credential>').replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi,'Bearer <credential>').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g,'?');const bytes=Buffer.from(text);let start=Math.max(0,bytes.length-2048);while(start<bytes.length&&(bytes[start]&0xc0)===0x80)start++;return bytes.subarray(start).toString('utf8');}
 function instrumentReadonlyIdentity(script){
-  const type='Add-Type -TypeDefinition $s;',identity="if($c.action -eq 'identity'){";
-  assert.equal(script.split(type).length,2);assert.equal(script.split(identity).length,2);
+  const base64=script.match(/\$b=\[Convert\]::FromBase64String\('[A-Za-z0-9+/=]+'\);/);assert.ok(base64);
+  const identity="if($c.action -eq 'identity'){";assert.equal(script.split(identity).length,2);
   const marker=phase=>"[Console]::Error.WriteLine('AP_IDENTITY_"+phase+"');[Console]::Error.Flush();";
-  return marker('ENTRY')+marker('BEFORE_GZIP')+script.replace(type,marker('BEFORE_ADDTYPE')+type+marker('AFTER_ADDTYPE')).replace(identity,identity+marker('BEFORE_IDENTITY'))+marker('COMPLETE');
+  let instrumented=script;
+  for(const [phase,fragment] of [['BASE64',base64[0]],['MEMORY_CTOR','$m=New-Object IO.MemoryStream(,$b);'],['GZIP_CTOR','$g=New-Object IO.Compression.GZipStream($m,[IO.Compression.CompressionMode]::Decompress);'],['READER_CTOR','$r=New-Object IO.StreamReader($g,[Text.Encoding]::UTF8);'],['READ_TO_END','$s=$r.ReadToEnd();'],['DISPOSE','$r.Dispose();$g.Dispose();$m.Dispose();'],['ADDTYPE','Add-Type -TypeDefinition $s;']]){assert.equal(instrumented.split(fragment).length,2);instrumented=instrumented.replace(fragment,marker('BEFORE_'+phase)+fragment+marker('AFTER_'+phase));}
+  return marker('ENTRY')+marker('BEFORE_GZIP')+instrumented.replace(identity,identity+marker('BEFORE_IDENTITY'))+marker('COMPLETE');
 }
 let identityReplayAttempted=false;
 async function actualClient(script,options,config){try{return await ps.runServicePowerShell(script,options);}catch(error){
