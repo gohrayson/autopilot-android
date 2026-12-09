@@ -83,10 +83,42 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          evidence="$GITHUB_WORKSPACE/ci-production-upgrade-results/kvm-precondition.txt"
+          observe_kvm() {
+            printf 'KVM_OBSERVATION phase=%s\n' "$1"
+            id
+            if [[ -e /dev/kvm ]]; then
+              ls -l /dev/kvm
+              stat --format='KVM_STAT type=%F mode=%a uid=%u gid=%g major=%t minor=%T' /dev/kvm
+            else
+              printf 'KVM_PRESENT=false\n'
+            fi
+            if [[ -r /dev/kvm ]]; then printf 'KVM_READABLE=true\n'; else printf 'KVM_READABLE=false\n'; fi
+            if [[ -w /dev/kvm ]]; then printf 'KVM_WRITABLE=true\n'; else printf 'KVM_WRITABLE=false\n'; fi
+          }
+          observe_kvm before 2>&1 | tee "$evidence"
+          # Capture each setup command's actual result before enforcing the final
+          # resource gate: trigger can fail even when the device is already usable.
+          set +e
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          test -r /dev/kvm && test -w /dev/kvm
+          rule_status=${PIPESTATUS[1]}
+          sudo udevadm control --reload-rules 2>&1 | tee -a "$evidence"
+          reload_status=${PIPESTATUS[0]}
+          sudo udevadm trigger --name-match=kvm 2>&1 | tee -a "$evidence"
+          trigger_status=${PIPESTATUS[0]}
+          sudo udevadm settle --timeout=10 2>&1 | tee -a "$evidence"
+          settle_status=${PIPESTATUS[0]}
+          printf 'KVM_SETUP_EXIT rule=%s reload=%s trigger=%s settle=%s\n' "$rule_status" "$reload_status" "$trigger_status" "$settle_status" | tee -a "$evidence"
+          timeout --signal=TERM 10 bash -c 'until test -r /dev/kvm && test -w /dev/kvm; do sleep 0.25; done'
+          access_status=$?
+          observe_kvm after 2>&1 | tee -a "$evidence"
+          set -e
+          printf 'KVM_ACCESS_EXIT=%s\n' "$access_status" | tee -a "$evidence"
+          if [[ "$access_status" -ne 0 ]] || [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            echo 'KVM precondition failed: require an actual readable/writable character device' | tee -a "$evidence" >&2
+            exit 1
+          fi
+          printf 'KVM_PRECONDITION_PASS actualCharacterDevice=true readable=true writable=true\n' | tee -a "$evidence"
       - name: Exercise genuine signed old app through canonical latest updater UI
         uses: reactivecircus/android-emulator-runner@v2
         with:
