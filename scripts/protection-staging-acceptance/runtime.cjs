@@ -1,0 +1,66 @@
+'use strict';
+// Disposable hosted acceptance only. It exercises the real ordinary adapters,
+// actual administrator setup, SCM broker and collector. Never invoke locally.
+const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),assert=require('node:assert/strict');
+const [work,mode,workspace]=process.argv.slice(2);
+if(process.argv.length!==5||process.env.GITHUB_ACTIONS!=='true'||process.env.RUNNER_ENVIRONMENT!=='github-hosted'||process.env.GITHUB_REPOSITORY!=='gohrayson/autopilot-android'||!['restricted-medium','elevated'].includes(mode)||!/^autopilot-protection-hosted-[a-f0-9]{32}$/.test(path.basename(work))||path.dirname(work)!==path.resolve(process.env.RUNNER_TEMP))throw Error('HOSTED_ONLY');
+const wp=require(path.join(workspace,'src/main/windows-protection')),ps=require(path.join(workspace,'src/main/protection-service'));
+const dataRoot=path.join(process.env.APPDATA,'Autopilot'),dataDir=path.join(dataRoot,'protection'),wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
+let setupRequests=0;
+const receipt={schemaVersion:1,status:'FAILED',stage:'initialization',appLaunchMode:mode,cases:[],preparations:[],errors:[],realProviderCoverage:false};
+function safe(value){return Object.fromEntries(['state','code','checkedAt','desiredEnabled','shieldScope','allProfilesShield','auditEnabled','auditPolicyFlags','auditBaselineFlags','firewallProfiles','recoveryStatus','bootstrapDiagnostic','serviceReady','serviceVersion','serviceCode'].map(key=>[key,value[key]]));}
+function save(name,value){fs.writeFileSync(path.join(work,name),JSON.stringify(value));}
+const oldDirectory=path.join(dataDir,'fixture-old-'+path.basename(work).slice(-32)),oldFile=path.join(oldDirectory,'keep.txt');
+async function observe(paths){
+  const data=Buffer.from(JSON.stringify({paths,root:dataRoot,oldDirectory,oldFile})).toString('base64');
+  const script=`$ErrorActionPreference='Stop';$c=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${data}'))|ConvertFrom-Json;$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;$values=@();foreach($p in $c.paths){$a=Get-Acl -LiteralPath $p;$r=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]));$exact=$r.Count -eq 3;foreach($s in @($sid,'S-1-5-18','S-1-5-32-544')){if(@($r|Where-Object {$_.IdentityReference.Value -ceq $s -and $_.AccessControlType -eq 'Allow' -and $_.FileSystemRights -eq 'FullControl' -and $_.InheritanceFlags -eq 'None' -and $_.PropagationFlags -eq 'None' -and -not $_.IsInherited}).Count -ne 1){$exact=$false}};$values+=@{userOwner=($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq $sid);adminOwner=($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq 'S-1-5-32-544');strictFinal=($exact -and $a.AreAccessRulesProtected)}};$unchanged=@();foreach($p in @($c.root,$c.oldDirectory,$c.oldFile)){$unchanged+=(Get-Acl -LiteralPath $p).Sddl};@{objects=$values;unchanged=$unchanged}|ConvertTo-Json -Depth 5 -Compress`;
+  return JSON.parse((await ps.runServicePowerShell(script,{timeoutMs:12000})).trim());
+}
+async function preparation(kind,directory,work){
+  assert.equal(path.dirname(directory),dataDir);
+  const names=kind==='setup'?['service.exe','collector.ps1','setup-state.json']:['state.json','control.json'];
+  const paths=[dataDir,directory,...names.map(name=>path.join(directory,name))],before=await observe(paths),bytesBefore=hash(fs.readFileSync(oldFile));
+  assert.ok(before.objects.slice(1).every(value=>mode==='elevated'?value.adminOwner:value.userOwner),'Launch default owner must be reproduced');
+  const result=await work(),after=await observe(paths);assert.ok(after.objects.every(value=>value.userOwner&&value.strictFinal));assert.deepEqual(after.unchanged,before.unchanged);assert.equal(hash(fs.readFileSync(oldFile)),bytesBefore);
+  receipt.preparations.push({kind,launchMode:mode,freshDefaultOwnerReproduced:true,allFinalOwnersUser:true,allFinalAclsExactProtectedNonInheriting:true,rootAndOldChildAclsUnchanged:true,oldChildBytesUnchanged:true,actualOpenNodeHandlesAccepted:true});return result;
+}
+async function run(script,options={}){
+  if(!options.plain){const match=script.match(/\$c=\[Text.Encoding\]::UTF8.GetString\(\[Convert\]::FromBase64String\('([A-Za-z0-9+/=]+)'\)\)/);if(match){const config=JSON.parse(Buffer.from(match[1],'base64').toString('utf8'));if(config.action==='prepare')return preparation('setup',config.directory,()=>ps.runServicePowerShell(script,options));}return ps.runServicePowerShell(script,options);}
+  assert.equal(++setupRequests,1,'Only the initial fixed setup is allowed');
+  const match=script.match(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/);assert.ok(match);
+  const child=require('node:zlib').gunzipSync(Buffer.from(match[1],'base64')).toString('utf8');
+  const suffix=child.match(/-ConfigBase64 '([A-Za-z0-9+/=]+)'$/);assert.ok(suffix);
+  const config=JSON.parse(Buffer.from(suffix[1],'base64').toString('utf8'));
+  const setupSource=fs.readFileSync(path.join(workspace,'src/main/protection/service-setup.ps1'),'utf8');
+  assert.equal(script,ps.setupLauncher(setupSource,config),'Only the exact production setup handover is accepted');
+  assert.equal(config.parentPid,process.pid);assert.equal(config.userDataRoot,dataRoot);assert.equal(path.dirname(config.stagingDirectory),dataDir);
+  save('setup-request.json',{config,scriptSha256:hash(Buffer.from(script)),setupSourceSha256:hash(Buffer.from(setupSource))});
+  const deadline=Date.now()+90000;
+  while(Date.now()<deadline){try{const result=JSON.parse(fs.readFileSync(path.join(work,'setup-reply.json'),'utf8'));assert.equal(result.ok,true);assert.ok(Number.isInteger(result.pid)&&result.pid>0);return JSON.stringify({launched:true,pid:result.pid});}catch(error){if(error.code!=='ENOENT')throw error;}await wait(100);}
+  throw Error('HOSTED_SETUP_HANDOVER_TIMEOUT');
+}
+async function main(){
+  fs.mkdirSync(oldDirectory,{recursive:true});fs.writeFileSync(oldFile,'OWNED FIXTURE SENTINEL');
+  const broker=ps.createProtectionService({dataDir,run});const protection=wp.createWindowsProtection({dataDir,broker,run:async(script,options)=>{const match=script.match(/-ConfigBase64 '([A-Za-z0-9+/=]+)'$/);if(match){const config=JSON.parse(Buffer.from(match[1],'base64').toString('utf8'));if(config.mode==='prepare')return preparation('session',config.directory,()=>wp.runProtectionScript(script,options));}return wp.runProtectionScript(script,options);}});
+  try{
+    const identity=await broker._identity();save('node-identity.json',{pid:process.pid,ticks:identity.parentTicks,userSid:identity.userSid});
+    receipt.stage='baseline';const before=JSON.parse((await wp.runProtectionScript(wp.collectorScript({mode:'inspect',nonce:'a'.repeat(32)}),{timeoutMs:20000})).trim().split(/\r?\n/).at(-1));
+    receipt.stage='initial-start';
+    const active=await protection.start({requestElevation:true});assert.equal(active.state,'monitoring');assert.equal(active.allProfilesShield,true);assert.equal(active.shieldScope,'all');assert.equal(active.auditEnabled,true);assert.equal(active.serviceReady,true);
+    receipt.cases.push({name:'actual-scm-collector-monitors-all-profiles',status:'PASS',proof:safe(active)});
+    receipt.stage='fresh-evidence';await wait(3200);const steady=await protection.refresh();assert.equal(steady.state,'monitoring');assert.ok(steady.checkedAt>active.checkedAt);
+    receipt.cases.push({name:'actual-collector-publishes-fresh-evidence',status:'PASS',proof:{first:active.checkedAt,next:steady.checkedAt}});
+    receipt.stage='stop';const stopped=await protection.stopMonitoring({preservePreference:true});assert.equal(stopped.state,'stopped');assert.equal(stopped.recoveryStatus,'none');assert.deepEqual(stopped.firewallProfiles,before.firewallProfiles);assert.equal(stopped.auditPolicyFlags,active.auditBaselineFlags);
+    receipt.cases.push({name:'stop-restores-profile-and-audit-baseline',status:'PASS',proof:safe(stopped)});
+    receipt.stage='subsequent-start';const again=await protection.start({requestElevation:false});assert.equal(again.state,'monitoring');assert.equal(setupRequests,1);
+    const secondStop=await protection.stopMonitoring({preservePreference:true});assert.equal(secondStop.state,'stopped');assert.equal(secondStop.recoveryStatus,'none');assert.deepEqual(secondStop.firewallProfiles,before.firewallProfiles);
+    receipt.cases.push({name:'subsequent-monitoring-without-setup',status:'PASS',proof:{setupRequests,state:again.state,stopped:secondStop.state}});
+    receipt.stage='recover-only';const recovered=await protection.recoverPreviousSession({requestElevation:false});assert.equal(recovered.state,'stopped');assert.equal(recovered.recoveryStatus,'none');assert.deepEqual(recovered.firewallProfiles,before.firewallProfiles);assert.equal(setupRequests,1);
+    receipt.cases.push({name:'recover-only-confirms-cleanup-without-setup',status:'PASS',proof:safe(recovered)});
+    receipt.status='PASS';
+  }catch(error){receipt.errors.push({type:/^[A-Za-z][A-Za-z0-9]{0,79}$/.test(error.name)?error.name:'Error',code:/^[A-Z][A-Z0-9_]{1,70}$/.test(error.code||error.message)?(error.code||error.message):'PROTECTION_HOSTED_ASSERTION',protection:safe(protection.status())});}
+  finally{try{await protection.stop();await broker.stop();}catch{receipt.errors.push({code:'HOSTED_PARENT_CLEANUP_FAILED'});}if(receipt.errors.length)receipt.status='FAILED';save('runtime-result.json',receipt);}
+  if(receipt.status!=='PASS')process.exitCode=1;
+}
+main().catch(error=>{save('runtime-result.json',{...receipt,errors:[{type:error.name,code:'HOSTED_INITIALIZATION_FAILED'}]});process.exitCode=1;});

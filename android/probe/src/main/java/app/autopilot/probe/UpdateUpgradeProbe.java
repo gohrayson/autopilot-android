@@ -156,7 +156,7 @@ public final class UpdateUpgradeProbe extends Instrumentation {
     }
     private static AccessibilityNodeInfo find(AccessibilityNodeInfo root,String text,boolean description){return find(root,text,description,0);}
     private static AccessibilityNodeInfo find(AccessibilityNodeInfo node,String text,boolean description,int depth){
-        if(node==null||depth>32)return null;CharSequence value=description?node.getContentDescription():node.getText();if(value!=null&&text.contentEquals(value))return node;
+        if(node==null||depth>32)return null;CharSequence value=description?node.getContentDescription():node.getText();if(value!=null&&(description?text.contentEquals(value):text.equalsIgnoreCase(value.toString())))return node;
         for(int i=0;i<node.getChildCount()&&i<256;i++){AccessibilityNodeInfo found=find(node.getChild(i),text,description,depth+1);if(found!=null)return found;}return null;
     }
     private static AccessibilityNodeInfo byClass(AccessibilityNodeInfo node,String name,int depth){if(node==null||depth>32)return null;if(name.equals(String.valueOf(node.getClassName())))return node;for(int i=0;i<node.getChildCount()&&i<256;i++){AccessibilityNodeInfo found=byClass(node.getChild(i),name,depth+1);if(found!=null)return found;}return null;}

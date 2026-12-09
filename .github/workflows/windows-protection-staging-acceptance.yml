@@ -1,0 +1,49 @@
+# Proposed private source only; root must review the exact account-free export.
+name: Disposable Windows protection staging acceptance
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-protection-staging-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  protection:
+    if: github.repository == 'gohrayson/autopilot-android' && github.event_name == 'workflow_dispatch' && github.event.repository.private == false
+    runs-on: windows-2022
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        app-launch-mode: [restricted-medium, elevated]
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/protection-staging-acceptance/
+            /src/main/protection/
+            /src/main/protection-service.js
+            /src/main/windows-protection.js
+            /src/main/sysproxy.js
+            /src/main/native-proxy.js
+            /src/main/tun/tun-native-guard.cs
+            /assets/protection/
+            /android/tools/windows-whole-device-tun-lab.ps1
+      - name: Install only the pinned HTTP import dependency
+        shell: pwsh
+        run: npm install --ignore-scripts --no-audit --no-fund --package-lock=false --no-save undici@6.29.0
+      - name: Exercise actual setup and broker from the selected launch mode
+        id: acceptance
+        shell: pwsh
+        run: |
+          & ./scripts/protection-staging-acceptance/run.ps1 -DisposableRunner -AppLaunchMode '${{ matrix.app-launch-mode }}'
+      - name: Retain bounded account-free evidence
+        if: always() && steps.acceptance.outputs.results_path != ''
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: windows-protection-staging-${{ matrix.app-launch-mode }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.acceptance.outputs.results_path }}
+          if-no-files-found: error
+          retention-days: 7

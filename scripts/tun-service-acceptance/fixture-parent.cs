@@ -87,14 +87,21 @@ public static class TunServiceFixtureParent {
     // Match Electron mkdir/mkdtemp/open: inherit the actual launch token's
     // default owner. Do not hide the production defect with UserDirectory.
     string oldDirectory=Path.Combine(container,"fixture-existing-"+WinGuard.RandomHex(12));Directory.CreateDirectory(oldDirectory);string oldFile=Path.Combine(oldDirectory,"keep.txt");File.WriteAllText(oldFile,"OWNED FIXTURE SENTINEL");string oldDirectorySecurity=SecurityHash(oldDirectory,true),oldFileSecurity=SecurityHash(oldFile,false),oldBytes=WinGuard.Hash(oldFile);
-    string directory=Path.Combine(container,"service-setup-"+WinGuard.RandomHex(12));Directory.CreateDirectory(directory);string receipt=Path.Combine(directory,"setup-state.json");File.WriteAllBytes(receipt,new byte[0]);var beforeOwners=new[]{Owner(container,true),Owner(directory,true),Owner(receipt,false)};
-    string expectedOwner=launchMode=="elevated"?WinGuard.Admins:sid;if(beforeOwners.Any(value=>value!=expectedOwner))throw new IOException("FIXTURE_DEFAULT_OWNER_NOT_REPRODUCED");
+    string directory=Path.Combine(container,"service-setup-"+WinGuard.RandomHex(12));Directory.CreateDirectory(directory);string receipt=Path.Combine(directory,"setup-state.json");
+    var creator=new FileStream(receipt,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.ReadWrite|FileShare.Delete);var creatorHandle=creator.SafeFileHandle;string[] beforeOwners;
+    try{
+      creator.Flush(true);beforeOwners=new[]{Owner(container,true),Owner(directory,true),Owner(receipt,false)};string expectedOwner=launchMode=="elevated"?WinGuard.Admins:sid;if(beforeOwners.Any(value=>value!=expectedOwner))throw new IOException("FIXTURE_DEFAULT_OWNER_NOT_REPRODUCED");
+      var beforeSecurity=new[]{SecurityHash(container,true),SecurityHash(directory,true),SecurityHash(receipt,false)};
+      var held=Client(new Dictionary<string,object>{{"action","prepare"},{"directory",directory}});object code;if(!Object.Equals(held["ok"],false)||!held.TryGetValue("code",out code)||!Object.Equals(code,"PATH_OPEN_FAILED"))throw new IOException("FIXTURE_HELD_WRITABLE_RECEIPT_ACCEPTED");
+      if(!beforeSecurity.SequenceEqual(new[]{SecurityHash(container,true),SecurityHash(directory,true),SecurityHash(receipt,false)}))throw new IOException("FIXTURE_HELD_RECEIPT_CHANGED_ACL");
+    }finally{creator.Dispose();}
+    if(!creatorHandle.IsClosed)throw new IOException("FIXTURE_RECEIPT_CREATOR_NOT_CLOSED");
     var response=Client(new Dictionary<string,object>{{"action","prepare"},{"directory",directory}});if(!Object.Equals(response["ok"],true))return response;
     foreach(string folder in new[]{container,directory})WinGuard.ValidateUserStageSecurity(Directory.GetAccessControl(folder).GetSecurityDescriptorBinaryForm(),sid,true);WinGuard.ValidateUserStageSecurity(File.GetAccessControl(receipt).GetSecurityDescriptorBinaryForm(),sid,true);
     bool rootUnchanged=SecurityHash(root,true)==rootSecurity,oldUnchanged=SecurityHash(oldDirectory,true)==oldDirectorySecurity&&SecurityHash(oldFile,false)==oldFileSecurity&&WinGuard.Hash(oldFile)==oldBytes;
     if(!rootUnchanged||!oldUnchanged)throw new IOException("FIXTURE_PREPARE_CHANGED_UNRELATED_ACL");
     using(var pin=WinGuard.Pin(receipt,false,PolicyGuard.Text(response,"receiptIdentity",100)))if(new FileInfo(receipt).Length!=0)throw new IOException("FIXTURE_PREPARE_RECEIPT_NOT_EMPTY");
-    response["directory"]=directory;response["preparationProof"]=new{launchMode=launchMode,defaultOwnerWasAdministrators=beforeOwners.All(value=>value==WinGuard.Admins),defaultOwnerWasUser=beforeOwners.All(value=>value==sid),threeFinalOwnersAreUser=true,threeProtectedExactNonInheritingAcls=true,receiptIdentityPreserved=true,rootAclUnchanged=rootUnchanged,oldChildAclAndBytesUnchanged=oldUnchanged};return response;
+    response["directory"]=directory;response["preparationProof"]=new{launchMode=launchMode,defaultOwnerWasAdministrators=beforeOwners.All(value=>value==WinGuard.Admins),defaultOwnerWasUser=beforeOwners.All(value=>value==sid),threeFinalOwnersAreUser=true,threeProtectedExactNonInheritingAcls=true,receiptIdentityPreserved=true,receiptCreatorClosedBeforePrepare=true,heldWritableReceiptRejected=true,heldWritableReceiptAclUnchanged=true,rootAclUnchanged=rootUnchanged,oldChildAclAndBytesUnchanged=oldUnchanged};return response;
   }
   static string EnsureNative(){
     string source=Path.Combine(TunConfiguration.InstallRoot,"resources","mihomo","mihomo.exe");using(var pin=WinGuard.Pin(source,false,null)){WinGuard.TrustedInstalled(source,false);if(new FileInfo(source).Length!=TunConfiguration.NativeSize||WinGuard.Hash(source)!=TunConfiguration.NativeSha)throw new IOException("FIXTURE_INSTALLED_NATIVE_HASH");Directory.CreateDirectory(Path.GetDirectoryName(Native));if(!File.Exists(Native))File.Copy(source,Native,false);}
