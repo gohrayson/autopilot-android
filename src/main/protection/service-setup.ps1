@@ -89,7 +89,7 @@ function Write-Owned([string]$target,[byte[]]$bytes) {
     if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'SETUP_TARGET_PATH'}
     $acl=$item.GetAccessControl();if($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin @('S-1-5-32-544','S-1-5-18')){throw 'SETUP_TARGET_OWNER'}
     foreach($r in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){if($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -notin @('S-1-5-32-544','S-1-5-18')){throw 'SETUP_TARGET_ACL'}}
-    [IO.File]::Replace($temp,$target,$null)
+    [IO.File]::Replace($temp,$target,[System.Management.Automation.Language.NullString]::Value)
   } else {[IO.File]::Move($temp,$target)}
   $pins.Add([AutopilotServiceSetup]::PinTarget($target))
   $verified=(Get-Item -LiteralPath $target -Force).GetAccessControl()
