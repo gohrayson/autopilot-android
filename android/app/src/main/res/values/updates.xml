@@ -17,7 +17,7 @@
     <string name="update_hint_installing">Verifying the saved APK and preparing Android’s installation screen.</string>
     <string name="update_hint_downloading">Downloading the update. Install enables after the complete APK passes verification.</string>
     <string name="update_hint_wait">An update operation is running. Its status appears above.</string>
-    <string name="update_hint_ready">Download complete and verified. Tap Install update to continue. Automatic checks wait while this update is ready.</string>
+    <string name="update_hint_ready">Download complete and verified. Tap Install update, or Check now for a newer release. You can skip versions.</string>
     <string name="update_hint_available">Tap Download update first. Install enables after the download and verification finish.</string>
     <string name="update_hint_current">No newer release was found. Tap Check now to check again.</string>
     <string name="update_hint_check">Tap Check now first. Download enables when a newer release is found; Install enables after verification.</string>

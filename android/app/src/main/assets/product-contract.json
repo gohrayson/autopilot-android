@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "productVersion": "0.5.9",
-  "androidVersionCode": 28,
+  "productVersion": "0.6.1",
+  "androidVersionCode": 30,
   "services": [
     "claude",
     "chatgpt",
@@ -413,6 +413,7 @@
     {
       "id": "tun_routing",
       "platforms": [
+        "windows",
         "android"
       ]
     },

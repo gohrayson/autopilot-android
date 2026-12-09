@@ -14,6 +14,10 @@ jobs:
     if: github.repository == 'gohrayson/autopilot-android' && github.event_name == 'workflow_dispatch' && github.event.repository.private == false
     runs-on: windows-2022
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        app-launch-mode: [restricted-medium, elevated]
     steps:
       - name: Checkout reviewed closed service and disposable fixtures
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -33,19 +37,19 @@ jobs:
             /src/shared/windows-tun-contract.json
             /src/shared/product-contract.json
             /assets/geoip.metadb
-      - name: Compile actual service and exercise SCM with restricted app parent
+      - name: Compile actual service and exercise SCM with actual app launch mode
         id: acceptance
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          & ./scripts/tun-service-acceptance/run.ps1 -DisposableRunner
+          & ./scripts/tun-service-acceptance/run.ps1 -DisposableRunner -AppLaunchMode '${{ matrix.app-launch-mode }}'
       - name: Retain scoped evidence even when acceptance fails
         if: always() && steps.acceptance.outputs.results_path != ''
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: windows-tun-service-acceptance-${{ github.run_id }}-${{ github.run_attempt }}
+          name: windows-tun-service-acceptance-${{ matrix.app-launch-mode }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.acceptance.outputs.results_path }}
           if-no-files-found: error
           retention-days: 7

@@ -65,7 +65,7 @@ public final class UpdateManager {
     }
     public void start() {
         schedule();
-        enqueue("restore", "restoring", () -> { restore(); if (ready == null && automaticChecks()) check(true); else if("restoring".equals(phase))phase="idle"; }, null);
+        enqueue("restore", "restoring", () -> { restore(); if (automaticCheckAllowed() && (ready == null || due())) check(true); else if("restoring".equals(phase))phase="idle"; }, null);
     }
     public boolean automaticChecks() { return prefs.getBoolean("automaticChecks", true); }
     public boolean wifiDownloads() { return prefs.getBoolean("wifiDownloads", true); }
@@ -96,6 +96,7 @@ public final class UpdateManager {
                     .put("lastCheckSucceededAt",prefs.getLong("lastCheckSucceededAt",0))
                     .put("lastChecked", prefs.getLong("lastChecked", 0)).put("ready", ready != null)
                     .put("available", release != null).put("versionName", release == null ? "" : release.versionName)
+                    .put("versionCode", release == null ? 0 : release.versionCode)
                     .put("notes", release == null ? "" : release.notes)
                     .put("sizeBytes", release == null ? 0 : release.sizeBytes)
                     .put("installPermission",app.getPackageManager().canRequestPackageInstalls())
@@ -119,7 +120,9 @@ public final class UpdateManager {
         TransferProgress current=progress;UpdateProgress.Snapshot bytes=current==null?null:current.metrics.snapshot(System.nanoTime(),"downloading".equals(phase));
         UpdateManifest cached=ready!=null?ready:available;boolean localPresent=false;long localSize=0;
         if(cached!=null)try{File file=apkFile(cached);localPresent=file.isFile();localSize=localPresent?file.length():0;}catch(IOException ignored){}
-        return "Updates: " + phase + " / " + error + "\nUpdate last check: " + prefs.getLong("lastChecked", 0)
+        return "Updates: " + phase + " / " + error + "\nUpdate installed: " + BuildConfig.VERSION_NAME + " / code " + BuildConfig.VERSION_CODE
+                +"\nUpdate target: "+(available==null?"none":available.versionName+" / code "+available.versionCode)
+                +"\nUpdate last check: " + prefs.getLong("lastChecked", 0)
                 +"\nUpdate busy: "+busy.get()+" / operation: "+operation+" / started: "+operationStartedAt+" / elapsed ms: "+operationElapsedMs()
                 +"\nUpdate route: "+route+" / feed host: "+feedHost()
                 +"\nUpdate last successful check: "+prefs.getLong("lastCheckSucceededAt",0)
@@ -131,13 +134,22 @@ public final class UpdateManager {
     public boolean requestCheckNow() { return enqueue("check", "checking", () -> check(true), null); }
     public void foregroundCheck() {
         long last=prefs.getLong("lastChecked",0), now=System.currentTimeMillis();
-        if(ready==null&&automaticChecks()&&!busy.get()&&(last==0||now<last||now-last>=15*60*1000L)) checkNow();
+        if(automaticCheckAllowed()&&!busy.get()&&(last==0||now<last||now-last>=15*60*1000L)) checkNow();
     }
     public void cancelBackgroundWork() { cancelRequested=true; Thread thread=worker; if(thread!=null)thread.interrupt(); }
     public void backgroundCheck(Runnable completed) {
-        // A verified local APK needs no network hop before the user can install it.
-        if(ready!=null){if(completed!=null)main.post(completed);return;}
-        enqueue("background", null, () -> { if (ready == null && automaticChecks() && due()) check(true); }, completed);
+        // A cached intermediate release must not pin discovery. Failed checks retain
+        // the verified APK, and an explicit install still needs no network hop.
+        enqueue("background", null, () -> { if (automaticCheckAllowed() && due()) check(true); }, completed);
+    }
+    private boolean automaticCheckAllowed(){
+        if(!automaticChecks())return false;
+        // Do not cancel a replacement Android is currently applying. A pending
+        // confirmation can still be superseded by a newer verified manifest.
+        int id=prefs.getInt("sessionId",-1);
+        if(ready==null||id<0||!"installing".equals(prefs.getString("sessionState","")))return true;
+        try{return app.getPackageManager().getPackageInstaller().getSessionInfo(id)==null;}
+        catch(RuntimeException unavailable){return false;}
     }
     public void downloadNow() { requestDownloadNow(); }
     public boolean requestDownloadNow() { return enqueue("download", "downloading", ()->{UpdateManifest release=available;if(release!=null)clearUserPause(release);download();}, null); }
@@ -300,9 +312,17 @@ public final class UpdateManager {
         }
         if (!release.supportsSdk(Build.VERSION.SDK_INT)) throw new UpdateDownload.UpdateException("UPDATE_ANDROID_UNSUPPORTED");
         UpdateManifest previousAvailable=available,previousReady=ready;
-        if(previousAvailable!=null&&!sameRelease(previousAvailable,release))downloader.discardResume(previousAvailable,directory);
+        boolean changed=(previousAvailable!=null&&!sameRelease(previousAvailable,release))
+                ||(previousReady!=null&&!sameRelease(previousReady,release));
+        boolean staleSession=prefs.getInt("sessionId",-1)!=-1
+                &&(previousReady==null||!sameRelease(previousReady,release));
         if(!prefs.edit().putString("manifest", json(release).toString()).putString("manifestFeed", release.manifestUrl).commit())
             throw new UpdateDownload.UpdateException("UPDATE_STORAGE_ERROR");
+        if(changed||staleSession){
+            abandonSession();installCallback=null;
+            if(previousAvailable!=null&&!sameRelease(previousAvailable,release))downloader.discardResume(previousAvailable,directory);
+            NotificationManager notifications=app.getSystemService(NotificationManager.class);if(notifications!=null)notifications.cancel(NOTIFICATION_ID);
+        }
         available = release;
         if(previousAvailable!=null&&!previousAvailable.sha256.equals(release.sha256)){
             pausedReleaseHash="";prefs.edit().remove("pausedReleaseHash").apply();
@@ -411,6 +431,7 @@ public final class UpdateManager {
                 downloader.discardResume(release,directory);cleanup(null);
                 prefs.edit().remove("manifest").remove("manifestFeed").remove("pausedReleaseHash").apply();pausedReleaseHash="";return;
             }
+            if(prefs.getInt("sessionId",-1)!=-1&&prefs.getInt("sessionVersion",0)!=release.versionCode)abandonSession();
             available = release;
             File file = apkFile(release);
             if (file.isFile()) {

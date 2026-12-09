@@ -110,8 +110,10 @@ errors = sum(case.find("error") is not None for case in cases)
 skipped = sum(case.find("skipped") is not None for case in cases)
 missing = []
 for classname, methods in selected.items():
-    observed = {case.get("name") for case in cases if case.get("classname") == classname}
+    class_cases = [case for case in cases if case.get("classname") == classname]
+    observed = {case.get("name") for case in class_cases}
     missing.extend(f"{classname}.{method}" for method in sorted(methods - observed))
+    print(f"ANDROID_RUNTIME_CLASS_XML_RECEIPT class={classname} tests={len(class_cases)} expected={len(methods)}")
 expected = sum(len(methods) for methods in selected.values())
 counts = Counter((case.get("classname"), case.get("name")) for case in cases)
 duplicates = [f"{classname}.{method}" for (classname, method), count in counts.items() if count > 1]

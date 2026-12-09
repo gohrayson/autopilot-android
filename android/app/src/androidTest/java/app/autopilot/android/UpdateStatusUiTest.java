@@ -102,39 +102,80 @@ public final class UpdateStatusUiTest {
         }
     }
 
-    @Test(timeout=60000) public void readyUpdateSkipsAutomaticChecksAndKeepsInstallEnabled()throws Exception{
+    @Test(timeout=60000) public void dueReadyUpdateFindsLatestAndSupersedesOwnedConfirmation()throws Exception{
         try(Fixture fixture=new Fixture()){
             // This test seeds only the controller's already-verified state to isolate scheduling.
             // It never installs or bypasses the production APK/hash/signature verification paths.
             UpdateManifest release=UpdateManifest.parse(fixture.transport.manifest,FEED,fixture.context.getPackageName());
             put(fixture.manager,"available",release);put(fixture.manager,"ready",release);put(fixture.manager,"phase","ready");
             fixture.manager.preferences(true,false,false);
+            assertTrue(fixture.prefs.edit().putLong("lastChecked",System.currentTimeMillis()).commit());
             fixture.open();
             fixture.manager.foregroundCheck();
             CountDownLatch completed=new CountDownLatch(1);
             fixture.manager.backgroundCheck(completed::countDown);
-            assertTrue("A skipped JobService check must still complete",completed.await(5,TimeUnit.SECONDS));
+            assertTrue("A not-yet-due JobService check must still complete",completed.await(5,TimeUnit.SECONDS));
             assertFalse(fixture.manager.state().optBoolean("busy"));
             assertEquals(0,fixture.transport.requests.get());
             assertTrue(fixture.enabled("updateInstall"));
             assertFalse(fixture.enabled("updateDownload"));
             fixture.assertButtonColors("updateInstall",true,0xff51e1e8,0xff07101b);
             fixture.assertButtonColors("updateDownload",false,0xff152536,0xff6f8299);
-            assertTrue(fixture.text("updateActionHint").contains("Automatic checks wait"));
+            assertTrue(fixture.text("updateActionHint").contains("skip versions"));
 
+            android.content.pm.PackageInstaller installer=fixture.app.getPackageManager().getPackageInstaller();
+            android.content.pm.PackageInstaller.SessionParams params=new android.content.pm.PackageInstaller.SessionParams(android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+            params.setAppPackageName(fixture.context.getPackageName());
+            int oldSession=installer.createSession(params);
+            try{
+            assertTrue(fixture.prefs.edit().putInt("sessionId",oldSession).putInt("sessionVersion",release.versionCode).putString("sessionState","confirmation").commit());
+            put(fixture.manager,"confirmation",new Intent("app.autopilot.fixture.NEVER_OPENED"));
             fixture.transport.next("network",true);
             fixture.click("updateCheck");fixture.awaitIdle();
             assertEquals("UPDATE_NETWORK_ERROR",fixture.manager.state().optString("error"));
             assertEquals("ready",fixture.manager.state().optString("phase"));
             assertTrue("A failed manual check must keep the already-verified release",fixture.manager.state().optBoolean("ready"));
             assertTrue(fixture.enabled("updateInstall"));
+            assertNotNull("Failed discovery must not discard the owned ready confirmation",installer.getSessionInfo(oldSession));
             fixture.manager.foregroundCheck();
-            fixture.manager.backgroundCheck(completed::countDown);
-            fixture.instrumentation.waitForIdleSync();
-            assertFalse(fixture.manager.state().optBoolean("busy"));
-            assertEquals("Automatic checks must not fetch over the ready APK",1,fixture.transport.requests.get());
+            assertEquals("Fresh checks remain rate limited",1,fixture.transport.requests.get());
+
+            fixture.transport.manifest=new JSONObject(fixture.transport.manifest).put("versionCode",release.versionCode+10)
+                    .put("versionName","99.0.10-ui").put("apkUrl","https://updates.example.org/fixture/latest.apk").toString();
+            fixture.transport.next("success",true);
+            assertTrue(fixture.prefs.edit().putLong("lastChecked",0).commit());
+            fixture.manager.foregroundCheck();fixture.awaitIdle();
+            assertEquals(2,fixture.transport.requests.get());
+            assertEquals("99.0.10-ui",fixture.manager.state().optString("versionName"));
+            assertEquals(release.versionCode+10,fixture.manager.state().optInt("versionCode"));
+            assertEquals("available",fixture.manager.state().optString("phase"));
+            assertFalse("Old APK bytes must not be advertised as the latest ready release",fixture.manager.state().optBoolean("ready"));
+            assertTrue(fixture.enabled("updateDownload"));assertFalse(fixture.enabled("updateInstall"));
+            long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+            while(installer.getSessionInfo(oldSession)!=null&&System.nanoTime()<until)Thread.sleep(20);
+            assertNull("Only the obsolete owned confirmation session must be abandoned",installer.getSessionInfo(oldSession));
+            assertEquals(-1,fixture.prefs.getInt("sessionId",-1));assertNull(get(fixture.manager,"confirmation"));
+            }finally{try{installer.abandonSession(oldSession);}catch(Exception ignored){}}
             assertNull(fixture.app.engine);
-            System.out.println("AUTOPILOT_UPDATE_READY_SCHEDULING_ACCEPTED seeded-ready skips-foreground skips-background preserves-job-callback manual-failure-keeps-install no-install-invoked");
+            System.out.println("AUTOPILOT_UPDATE_READY_SCHEDULING_ACCEPTED seeded-ready due-foreground-check direct-gap-10 latest-selected old-confirmation-abandoned failed-check-keeps-ready no-install-invoked");
+        }
+    }
+
+    @Test(timeout=60000) public void backgroundDueCheckDoesNotRequireInstallingCachedIntermediate()throws Exception{
+        try(Fixture fixture=new Fixture()){
+            UpdateManifest old=UpdateManifest.parse(fixture.transport.manifest,FEED,fixture.context.getPackageName());
+            put(fixture.manager,"available",old);put(fixture.manager,"ready",old);put(fixture.manager,"phase","ready");
+            fixture.manager.preferences(true,false,false);
+            fixture.transport.manifest=new JSONObject(fixture.transport.manifest).put("versionCode",old.versionCode+20)
+                    .put("versionName","99.0.20-ui").toString();fixture.transport.next("success",true);
+            assertTrue(fixture.prefs.edit().putLong("lastChecked",0).commit());
+            CountDownLatch completed=new CountDownLatch(1);fixture.manager.backgroundCheck(completed::countDown);
+            assertTrue(completed.await(10,TimeUnit.SECONDS));fixture.awaitIdle();
+            assertEquals(1,fixture.transport.requests.get());
+            assertEquals(old.versionCode+20,fixture.manager.state().optInt("versionCode"));
+            assertFalse(fixture.manager.state().optBoolean("ready"));assertEquals("available",fixture.manager.state().optString("phase"));
+            assertNull(fixture.app.engine);
+            System.out.println("AUTOPILOT_UPDATE_BACKGROUND_SKIP_ACCEPTED seeded-ready due-background-check direct-gap-20 latest-selected job-completed no-install-invoked");
         }
     }
 
@@ -252,7 +293,7 @@ public final class UpdateStatusUiTest {
         Gate(String mode,boolean released){this.mode=mode;if(released)release.countDown();}
     }
     private static final class ScriptedTransport implements UpdateDownload.Transport{
-        final String manifest;final AtomicInteger requests=new AtomicInteger();final AtomicReference<Gate> next=new AtomicReference<>();
+        volatile String manifest;final AtomicInteger requests=new AtomicInteger();final AtomicReference<Gate> next=new AtomicReference<>();
         ScriptedTransport(String packageName)throws Exception{
             manifest=new JSONObject().put("schemaVersion",1).put("packageName",packageName).put("versionCode",2147483000)
                     .put("versionName","99.0.0-ui").put("minSdk",26).put("apkUrl","https://updates.example.org/fixture/app.apk")

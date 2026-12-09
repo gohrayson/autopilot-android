@@ -180,6 +180,29 @@ public class UpdateDownloadTest {
         File result = download.download(release, temporary.newFolder());
         assertEquals(hash(APK), hash(Files.readAllBytes(result.toPath()))); assertEquals(2, requests.get());
     }
+    @Test public void syntheticSkipUpgradeFetchesOnlyLatestFullPayloadAndChecksArchiveContract() throws Exception {
+        // Synthetic bytes/archive metadata exercise transport + integrity + identity policy;
+        // the opt-in production-UI probe separately proves real APK parsing and installation.
+        String feed="https://updates.example.test/autopilot/latest.json",apk="https://updates.example.test/autopilot/latest.apk";
+        JSONObject metadata=UpdateManifestTest.json().put("packageName",UpdateIdentity.PACKAGE_NAME)
+                .put("versionCode",30).put("versionName","0.6.1").put("apkUrl",apk)
+                .put("sizeBytes",APK.length).put("sha256",hash(APK));
+        java.util.List<String> requested=java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        UpdateDownload download=new UpdateDownload(uri->{
+            requested.add(uri.toASCIIString());assertTrue(uri.toASCIIString().equals(feed)||uri.toASCIIString().equals(apk));
+            byte[] bytes=uri.toASCIIString().equals(feed)?metadata.toString().getBytes(StandardCharsets.UTF_8):APK;
+            return response(200,bytes.length,new ByteArrayInputStream(bytes),new AtomicBoolean());
+        });
+        UpdateManifest latest=download.fetchManifest(feed,UpdateIdentity.PACKAGE_NAME);
+        assertTrue(latest.isNewerThan(26));assertTrue(latest.supportsSdk(36));
+        File payload=download.download(latest,temporary.newFolder());
+        assertArrayEquals(APK,Files.readAllBytes(payload.toPath()));assertEquals(latest.sha256,hash(Files.readAllBytes(payload.toPath())));
+        java.util.Set<String> signer=java.util.Set.of("a".repeat(64));
+        UpdateIdentity.verify(latest,UpdateIdentity.PACKAGE_NAME,26,UpdateIdentity.PACKAGE_NAME,30,"0.6.1",26,36,signer,signer);
+        rejects("UPDATE_VERSION_MISMATCH",()->UpdateIdentity.verify(latest,UpdateIdentity.PACKAGE_NAME,26,UpdateIdentity.PACKAGE_NAME,28,"0.5.9",26,36,signer,signer));
+        rejects("UPDATE_SIGNER_MISMATCH",()->UpdateIdentity.verify(latest,UpdateIdentity.PACKAGE_NAME,26,UpdateIdentity.PACKAGE_NAME,30,"0.6.1",26,36,signer,java.util.Set.of("b".repeat(64))));
+        assertEquals(java.util.List.of(feed,apk),requested);
+    }
     @Test public void sameOriginRedirectAllowsRelativeLocationAndTransientQueryOnly() throws Exception {
         AtomicInteger requests = new AtomicInteger(); AtomicBoolean redirectClosed = new AtomicBoolean();
         UpdateDownload download = new UpdateDownload(uri -> {

@@ -73,6 +73,10 @@ namespace Autopilot.Tun {
     [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr process,int kind,out BasicProcess info,int size,out int length);
     [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
     [DllImport("advapi32.dll",SetLastError=true)] static extern bool GetTokenInformation(IntPtr token,int kind,IntPtr data,int size,out int needed);
+    [DllImport("advapi32.dll")] static extern uint GetSecurityInfo(SafeFileHandle handle,int kind,uint information,out IntPtr owner,out IntPtr group,out IntPtr dacl,out IntPtr sacl,out IntPtr descriptor);
+    [DllImport("advapi32.dll")] static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
+    [DllImport("advapi32.dll")] static extern uint SetSecurityInfo(SafeFileHandle handle,int kind,uint information,IntPtr owner,IntPtr group,IntPtr dacl,IntPtr sacl);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
     [DllImport("iphlpapi.dll",SetLastError=true)] static extern uint GetExtendedTcpTable(IntPtr table,ref uint size,bool order,uint family,int kind,uint reserved);
     [DllImport("iphlpapi.dll")] static extern uint GetIpForwardTable2(ushort family,out IntPtr table);
     [DllImport("iphlpapi.dll")] static extern void FreeMibTable(IntPtr table);
@@ -89,13 +93,63 @@ namespace Autopilot.Tun {
     // PowerShell converts $null to string.Empty for a string parameter. Keep
     // no-expected-identity calls distinct so only C# supplies the null sentinel.
     public static FilePin Pin(string path,bool directory){return Pin(path,directory,null);}
-    public static FilePin Pin(string path,bool directory,string expected) {
-      path=Full(path);var handle=CreateFile(path,0x80000000u,directory?3u:1u,IntPtr.Zero,3,directory?0x02200000u:0x00200000u,IntPtr.Zero);
+    public static FilePin Pin(string path,bool directory,string expected) {return PinAccess(path,directory,expected,0x80000000u);}
+    static FilePin PinAccess(string path,bool directory,string expected,uint access) {
+      path=Full(path);var handle=CreateFile(path,access,directory?3u:1u,IntPtr.Zero,3,directory?0x02200000u:0x00200000u,IntPtr.Zero);
       if(handle.IsInvalid)throw new IOException("PATH_OPEN_FAILED");FileInformation info;
       if(!GetFileInformationByHandle(handle,out info)||(info.Attr&0x400)!=0||((info.Attr&0x10)!=0)!=directory||(!directory&&info.Links!=1)){handle.Dispose();throw new IOException("UNSAFE_PATH");}
       var id=info.Volume+":"+info.IndexHigh+":"+info.IndexLow;
       if(expected!=null&&id!=expected){handle.Dispose();throw new IOException("FILE_IDENTITY_CHANGED");}
       return new FilePin(path,directory,handle,id);
+    }
+    static byte[] HandleSecurity(FilePin pin){
+      IntPtr owner,group,dacl,sacl,descriptor;uint status=GetSecurityInfo(pin.Handle,1,5,out owner,out group,out dacl,out sacl,out descriptor);
+      if(status!=0)throw new IOException("SETUP_SECURITY_READ",new System.ComponentModel.Win32Exception((int)status));
+      try{uint length=GetSecurityDescriptorLength(descriptor);if(length<20||length>65536)throw new IOException("SETUP_SECURITY_SIZE");var bytes=new byte[(int)length];Marshal.Copy(descriptor,bytes,0,bytes.Length);return bytes;}finally{if(descriptor!=IntPtr.Zero)LocalFree(descriptor);}
+    }
+    // Only the already-authenticated client uses these fixed staging helpers.
+    // Input may have the elevated token's Administrators default owner. Output
+    // must always have the real User SID and exactly three non-inheriting ACEs.
+    internal static byte[] UserStageDescriptor(string sid){
+      var user=new SecurityIdentifier(sid);if(user.IsWellKnown(WellKnownSidType.LocalSystemSid)||user.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)||user.IsWellKnown(WellKnownSidType.AnonymousSid))throw new IOException("SETUP_STAGE_USER");
+      var acl=new RawAcl(GenericAcl.AclRevision,3);foreach(string value in new[]{sid,SystemSid,Admins})acl.InsertAce(acl.Count,new CommonAce(AceFlags.None,AceQualifier.AccessAllowed,(int)FileSystemRights.FullControl,new SecurityIdentifier(value),false,null));
+      var descriptor=new RawSecurityDescriptor(ControlFlags.SelfRelative|ControlFlags.DiscretionaryAclPresent|ControlFlags.DiscretionaryAclProtected,user,null,null,acl);var bytes=new byte[descriptor.BinaryLength];descriptor.GetBinaryForm(bytes,0);return bytes;
+    }
+    internal static void ValidateUserStageSecurity(byte[] bytes,string sid,bool final){
+      var descriptor=new RawSecurityDescriptor(bytes,0);string owner=descriptor.Owner==null?null:descriptor.Owner.Value;
+      if(owner!=sid&&(final||owner!=Admins))throw new IOException("SETUP_STAGE_OWNER");
+      if(!final)return;
+      var acl=descriptor.DiscretionaryAcl;if((descriptor.ControlFlags&ControlFlags.DiscretionaryAclProtected)==0||acl==null||acl.Count!=3)throw new IOException("SETUP_STAGE_ACL");var expected=new HashSet<string>(new[]{sid,SystemSid,Admins},StringComparer.Ordinal);
+      foreach(GenericAce raw in acl){var ace=raw as CommonAce;if(ace==null||ace.AceFlags!=AceFlags.None||ace.AceQualifier!=AceQualifier.AccessAllowed||ace.IsCallback||ace.AccessMask!=(int)FileSystemRights.FullControl||!expected.Remove(ace.SecurityIdentifier.Value))throw new IOException("SETUP_STAGE_ACL");}
+      if(expected.Count!=0)throw new IOException("SETUP_STAGE_ACL");
+    }
+    static void ClaimUserStage(FilePin pin,string sid){
+      ValidateUserStageSecurity(HandleSecurity(pin),sid,false);var descriptor=new RawSecurityDescriptor(UserStageDescriptor(sid),0);var owner=new byte[descriptor.Owner.BinaryLength];descriptor.Owner.GetBinaryForm(owner,0);var acl=new byte[descriptor.DiscretionaryAcl.BinaryLength];descriptor.DiscretionaryAcl.GetBinaryForm(acl,0);IntPtr ownerMemory=IntPtr.Zero,aclMemory=IntPtr.Zero;
+      try{ownerMemory=Marshal.AllocHGlobal(owner.Length);aclMemory=Marshal.AllocHGlobal(acl.Length);Marshal.Copy(owner,0,ownerMemory,owner.Length);Marshal.Copy(acl,0,aclMemory,acl.Length);uint status=SetSecurityInfo(pin.Handle,1,0x80000005u,ownerMemory,IntPtr.Zero,aclMemory,IntPtr.Zero);if(status!=0)throw new IOException("SETUP_SECURITY_WRITE",new System.ComponentModel.Win32Exception((int)status));}finally{if(ownerMemory!=IntPtr.Zero)Marshal.FreeHGlobal(ownerMemory);if(aclMemory!=IntPtr.Zero)Marshal.FreeHGlobal(aclMemory);}
+      ValidateUserStageSecurity(HandleSecurity(pin),sid,true);
+    }
+    internal static void ValidateSetupStagePath(string directory,string knownRoot){
+      directory=Full(directory);knownRoot=Full(knownRoot);string container=System.IO.Path.GetDirectoryName(directory);
+      if(!SamePath(System.IO.Path.GetDirectoryName(container),knownRoot)||!SamePath(container,System.IO.Path.Combine(knownRoot,"tun"))||!System.Text.RegularExpressions.Regex.IsMatch(System.IO.Path.GetFileName(directory),"^service-setup-[A-Za-z0-9]+$",System.Text.RegularExpressions.RegexOptions.CultureInvariant))throw new IOException("SETUP_STAGE_PATH");
+    }
+    static void EmptySetupStage(string directory,string receipt){var entries=Directory.EnumerateFileSystemEntries(directory).Take(2).ToArray();if(entries.Length!=1||!SamePath(entries[0],receipt)||new FileInfo(receipt).Length!=0)throw new IOException("SETUP_STAGE_NOT_EMPTY");}
+    internal static string PrepareUserStage(string directory,string knownRoot,string sid){
+      ValidateSetupStagePath(directory,knownRoot);string container=System.IO.Path.Combine(knownRoot,"tun"),receipt=System.IO.Path.Combine(directory,"setup-state.json");var ancestors=Ancestors(knownRoot);
+      try{
+        // SetSecurityInfo does not propagate ACEs to existing children when
+        // the handle was opened with MAXIMUM_ALLOWED (documented API rule).
+        // Keep no-delete sharing and mutate only these three retained handles.
+        using(var root=PinAccess(knownRoot,true,null,0x80020000u))using(var tun=PinAccess(container,true,null,0x02000000u))using(var stage=PinAccess(directory,true,null,0x02000000u))using(var file=PinAccess(receipt,false,null,0x02000000u)){
+          var rootSecurity=new RawSecurityDescriptor(HandleSecurity(root),0);if(rootSecurity.Owner==null||rootSecurity.Owner.Value!=sid)throw new IOException("SETUP_STAGE_OWNER");
+          // Validate every object and the exact fresh shape before the first
+          // mutation. Retained no-delete pins prevent path substitution; the
+          // empty receipt pin also denies concurrent writes and extra links.
+          foreach(var pin in new[]{tun,stage,file})ValidateUserStageSecurity(HandleSecurity(pin),sid,false);EmptySetupStage(directory,receipt);
+          foreach(var pin in new[]{tun,stage,file})ClaimUserStage(pin,sid);
+          EmptySetupStage(directory,receipt);foreach(var pin in new[]{tun,stage,file}){FileInformation info;if(!GetFileInformationByHandle(pin.Handle,out info)||(info.Attr&0x400)!=0||((info.Attr&0x10)!=0)!=pin.Directory||(!pin.Directory&&(info.Links!=1||info.SizeHigh!=0||info.SizeLow!=0))||info.Volume+":"+info.IndexHigh+":"+info.IndexLow!=pin.Identity)throw new IOException("SETUP_STAGE_IDENTITY_CHANGED");ValidateUserStageSecurity(HandleSecurity(pin),sid,true);}
+          return file.Identity;
+        }
+      }finally{Dispose(ancestors);}
     }
     public static List<IDisposable> Ancestors(string path) {
       string full=Full(path),cursor=System.IO.Path.GetPathRoot(full);var pins=new List<IDisposable>();

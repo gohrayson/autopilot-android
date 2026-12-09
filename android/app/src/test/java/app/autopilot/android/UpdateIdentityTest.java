@@ -26,6 +26,19 @@ public class UpdateIdentityTest {
     @Test public void sameIdentityUpgradeAccepted() throws Exception {
         verify(UpdateIdentity.PACKAGE_NAME,3,UpdateIdentity.PACKAGE_NAME,4,"0.1.3",26,36,Set.of(A),Set.of(A));
     }
+    @Test public void directUpgradeCanSkipAnyNumberOfIntermediateVersions() throws Exception {
+        UpdateManifest latest=UpdateManifest.parse(new JSONObject().put("schemaVersion",1).put("packageName",UpdateIdentity.PACKAGE_NAME)
+                .put("versionCode",30).put("versionName","0.6.1").put("minSdk",26)
+                .put("apkUrl","https://github.com/gohrayson/autopilot-android/releases/download/android-v0.6.1/Autopilot.apk")
+                .put("sha256",A).put("sizeBytes",123).toString(),
+                "https://github.com/gohrayson/autopilot-android/releases/latest/download/latest.json",UpdateIdentity.PACKAGE_NAME);
+        for(long installed:new long[]{1,3,17,25,26,28}){
+            assertTrue(latest.isNewerThan(installed));
+            UpdateIdentity.verify(latest,UpdateIdentity.PACKAGE_NAME,installed,UpdateIdentity.PACKAGE_NAME,30,"0.6.1",26,36,Set.of(A),Set.of(A));
+        }
+        fails("UPDATE_VERSION_MISMATCH",()->UpdateIdentity.verify(latest,UpdateIdentity.PACKAGE_NAME,30,UpdateIdentity.PACKAGE_NAME,30,"0.6.1",26,36,Set.of(A),Set.of(A)));
+        fails("UPDATE_VERSION_MISMATCH",()->UpdateIdentity.verify(latest,UpdateIdentity.PACKAGE_NAME,28,UpdateIdentity.PACKAGE_NAME,28,"0.5.9",26,36,Set.of(A),Set.of(A)));
+    }
     @Test public void debugOrForeignPackageRejected() throws Exception {
         fails("UPDATE_PACKAGE_MISMATCH",()->verify(UpdateIdentity.PACKAGE_NAME+".debug",3,UpdateIdentity.PACKAGE_NAME,4,"0.1.3",26,36,Set.of(A),Set.of(A)));
         fails("UPDATE_PACKAGE_MISMATCH",()->verify(UpdateIdentity.PACKAGE_NAME,3,"com.example.other",4,"0.1.3",26,36,Set.of(A),Set.of(A)));

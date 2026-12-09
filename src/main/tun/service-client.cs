@@ -56,9 +56,10 @@ namespace Autopilot.Tun {
         }
       }
       if(action=="prepare"){
-        PolicyGuard.Exact(data,new[]{"action","parentPid","directory"});string directory=WinGuard.Full(PolicyGuard.Text(data,"directory",2048));string container=Path.GetDirectoryName(directory),root=Path.GetDirectoryName(container);
-        if(Path.GetFileName(container)!="tun"||Path.GetFileName(root)!="Autopilot"||!System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(directory),"^service-setup-[A-Za-z0-9]+$"))throw new IOException("SETUP_STAGE_PATH");var pins=WinGuard.Ancestors(directory);
-        try{foreach(string folder in new[]{root,container,directory}){var info=new DirectoryInfo(folder);if(info.GetAccessControl().GetOwner(typeof(SecurityIdentifier)).Value!=(string)identity["userSid"])throw new IOException("SETUP_STAGE_OWNER");}string file=Path.Combine(directory,"setup-state.json");using(var pin=WinGuard.Pin(file,false,null)){if(new FileInfo(file).Length!=0||new FileInfo(file).GetAccessControl().GetOwner(typeof(SecurityIdentifier)).Value!=(string)identity["userSid"])throw new IOException("SETUP_RECEIPT_IDENTITY");return new{protocolVersion=1,ok=true,receiptIdentity=pin.Identity};}}finally{WinGuard.Dispose(pins);}
+        PolicyGuard.Exact(data,new[]{"action","parentPid","directory"});string directory=WinGuard.Full(PolicyGuard.Text(data,"directory",2048));
+        string root=WinGuard.Full(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),"Autopilot"));
+        string receiptIdentity=WinGuard.PrepareUserStage(directory,root,(string)identity["userSid"]);
+        return new{protocolVersion=1,ok=true,receiptIdentity=receiptIdentity};
       }
       if(action=="request"){
         PolicyGuard.Exact(data,new[]{"action","parentPid","request"});var request=data["request"] as Dictionary<string,object>;if(request==null)throw new IOException("REQUEST_OBJECT");object raw;if(request.TryGetValue("config",out raw)){var config=raw as Dictionary<string,object>;if(config==null||PolicyGuard.Number(config,"parentPid")!=parentPid||PolicyGuard.Text(config,"parentTicks",20)!=(string)identity["parentTicks"])throw new IOException("REQUEST_PARENT_MISMATCH");}return Request(name,name,request);

@@ -1,0 +1,113 @@
+# Canonical source. Public copy: .github/workflows/android-production-upgrade-check.yml.
+name: Android signed production updater direct upgrade
+on:
+  workflow_dispatch:
+    inputs:
+      old_tag:
+        description: 'Existing official public Android release tag'
+        required: true
+        default: android-v0.5.7
+        type: string
+      old_code:
+        description: 'Version code of the genuine old production APK'
+        required: true
+        default: '26'
+        type: string
+      target_code:
+        description: 'Expected canonical public latest code; must skip at least one code'
+        required: true
+        default: '28'
+        type: string
+      old_manifest_sha256:
+        description: 'Reviewed exact SHA-256 of old tag latest.json (not the APK hash)'
+        required: true
+        default: 77e4f64a318c1952284934e5b2647a6a500fbc2ea4f70181d3e35314af2b31d3
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: android-production-upgrade-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  canonical-production-upgrade:
+    if: github.repository == 'gohrayson/autopilot-android' && github.event_name == 'workflow_dispatch' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      DISPOSABLE_UPGRADE: 'true'
+      UPGRADE_OLD_TAG: ${{ inputs.old_tag }}
+      UPGRADE_OLD_CODE: ${{ inputs.old_code }}
+      UPGRADE_TARGET_CODE: ${{ inputs.target_code }}
+      UPGRADE_OLD_MANIFEST_SHA256: ${{ inputs.old_manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Locate the reviewed Android probe project
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p ci-production-upgrade-results
+          if [[ -f android/settings.gradle ]]; then
+            project="$GITHUB_WORKSPACE/android"
+          elif [[ -f settings.gradle ]]; then
+            project="$GITHUB_WORKSPACE"
+          else
+            echo 'Reviewed Android settings missing' >&2
+            exit 1
+          fi
+          test -f "$project/probe/src/main/java/app/autopilot/probe/UpdateUpgradeProbe.java"
+          test -f "$project/tools/ci-production-upgrade-check.sh"
+          echo "AUTOPILOT_ANDROID_DIR=$project" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: '12266719'
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.13'
+      - name: Build only the separate account-free UI probe
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' > ci-production-upgrade-results/sdk-install.log 2>&1
+          gradle -p "$AUTOPILOT_ANDROID_DIR" --no-daemon --no-parallel --max-workers=1 --console=plain \
+            '-Dorg.gradle.jvmargs=-Xmx512m -XX:ActiveProcessorCount=2 -Dfile.encoding=UTF-8' :probe:assembleDebug \
+            2>&1 | tee ci-production-upgrade-results/probe-build.log
+      - name: Enable KVM on the disposable hosted runner
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Exercise genuine signed old app through canonical latest updater UI
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: default
+          arch: x86_64
+          profile: pixel_5
+          cores: 2
+          ram-size: 2048M
+          emulator-boot-timeout: 600
+          disable-linux-hw-accel: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -accel on
+          script: bash "$AUTOPILOT_ANDROID_DIR/tools/ci-production-upgrade-check.sh" "$AUTOPILOT_ANDROID_DIR"
+      - name: Preserve signed identity, real updater result and emulator evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: android-production-upgrade-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ci-production-upgrade-results/**
+            !ci-production-upgrade-results/old-production.apk
