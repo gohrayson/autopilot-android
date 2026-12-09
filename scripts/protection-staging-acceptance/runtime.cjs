@@ -4,18 +4,40 @@
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),assert=require('node:assert/strict');
 const [work,mode,workspace]=process.argv.slice(2);
 if(process.argv.length!==5||process.env.GITHUB_ACTIONS!=='true'||process.env.RUNNER_ENVIRONMENT!=='github-hosted'||process.env.GITHUB_REPOSITORY!=='gohrayson/autopilot-android'||!['restricted-medium','elevated'].includes(mode)||!/^autopilot-protection-hosted-[a-f0-9]{32}$/.test(path.basename(work))||path.dirname(work)!==path.resolve(process.env.RUNNER_TEMP))throw Error('HOSTED_ONLY');
+const childProcess=require('node:child_process'),originalExecFile=childProcess.execFile;
+function shellOperation(file,args){
+  if(typeof file!=='string'||path.basename(file).toLowerCase()!=='powershell.exe'||!Array.isArray(args))return null;
+  try{const encoded=args.indexOf('-EncodedCommand'),literal=args.indexOf('-Command');let source;if(encoded>=0)source=Buffer.from(args[encoded+1],'base64').toString('utf16le');else if(literal>=0)source=args[literal+1];else return null;
+    const client=source.match(/\$c=\[Text.Encoding\]::UTF8.GetString\(\[Convert\]::FromBase64String\('([A-Za-z0-9+/=]+)'\)\)/),collector=source.match(/-ConfigBase64 '([A-Za-z0-9+/=]+)'$/);let operation='other-fixed-shell';
+    if(client){const value=JSON.parse(Buffer.from(client[1],'base64').toString());if(['identity','query','request','prepare'].includes(value.action))operation='client-'+value.action;}
+    else if(collector){const value=JSON.parse(Buffer.from(collector[1],'base64').toString());if(['prepare','inspect','monitor','recover'].includes(value.mode))operation='collector-'+value.mode;}
+    return {operation,scriptSha256:hash(Buffer.from(source)),scriptChars:source.length,transport:encoded>=0?'encoded':'literal'};
+  }catch{return null;}
+}
+function recordShellFailure(file,args,error,stdout,stderr,durationMs){
+  if(!error||receipt.shellFailures.length>=8)return;const operation=shellOperation(file,args);if(!operation)return;
+  receipt.shellFailures.push({...operation,durationMs:Math.max(0,durationMs),killed:error.killed===true,signal:typeof error.signal==='string'&&/^[A-Z][A-Z0-9]{1,20}$/.test(error.signal)?error.signal:null,code:Number.isInteger(error.code)?error.code:typeof error.code==='string'&&/^[A-Z][A-Z0-9_]{1,70}$/.test(error.code)?error.code:null,stdoutTail:diagnosticTail(stdout),stderrTail:diagnosticTail(stderr),maximumTailBytes:2048,originalAttemptObserved:true});
+}
+function observedExecFile(file,args,options,callback){
+  if(typeof callback!=='function')return originalExecFile.apply(this,arguments);
+  const started=Date.now();try{return originalExecFile.call(this,file,args,options,function(...values){try{recordShellFailure(file,args,values[0],values[1],values[2],Date.now()-started);}catch{}return callback.apply(this,values);});}
+  catch(error){try{recordShellFailure(file,args,error,'','',Date.now()-started);}catch{}throw error;}
+}
+// Observe the original calls before the real modules capture execFile. Delegate
+// unchanged arguments/options/results; never replay a mutating operation.
+childProcess.execFile=observedExecFile;
 const wp=require(path.join(workspace,'src/main/windows-protection')),ps=require(path.join(workspace,'src/main/protection-service'));
 const dataRoot=path.join(process.env.APPDATA,'Autopilot'),dataDir=path.join(dataRoot,'protection'),wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
 let setupRequests=0;
-const receipt={schemaVersion:1,status:'FAILED',stage:'initialization',appLaunchMode:mode,cases:[],preparations:[],transportDiagnostics:[],errors:[],realProviderCoverage:false};
+const receipt={schemaVersion:1,status:'FAILED',stage:'initialization',appLaunchMode:mode,cases:[],preparations:[],transportDiagnostics:[],shellFailures:[],errors:[],realProviderCoverage:false};
 function safe(value){return Object.fromEntries(['state','code','checkedAt','desiredEnabled','shieldScope','allProfilesShield','auditEnabled','auditPolicyFlags','auditBaselineFlags','firewallProfiles','recoveryStatus','bootstrapDiagnostic','serviceReady','serviceVersion','serviceCode'].map(key=>[key,value[key]]));}
 function save(name,value){fs.writeFileSync(path.join(work,name),JSON.stringify(value));}
 function diagnosticTail(raw){let text=String(raw||'');text=text.replace(/#< CLIXML\s*/g,'').replace(/<S S="Error">([^<]*)<\/S>/g,(_,line)=>line.replace(/_x([a-f0-9]{4})_/gi,(_,hex)=>String.fromCharCode(parseInt(hex,16)))).replace(/<[^>]*>/g,'');text=text.replace(/[a-z]:[\\/][^\r\n"<>]*/gi,'<path>').replace(/\\\\[^\r\n"<>]+/g,'<path>').replace(/https?:\/\/[^\s"<>]+/gi,'<url>').replace(/(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})/g,'<credential>').replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi,'Bearer <credential>').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g,'?');const bytes=Buffer.from(text);let start=Math.max(0,bytes.length-2048);while(start<bytes.length&&(bytes[start]&0xc0)===0x80)start++;return bytes.subarray(start).toString('utf8');}
 let identityReplayAttempted=false;
 async function actualClient(script,options,config){try{return await ps.runServicePowerShell(script,options);}catch(error){
   if(config?.action==='identity'&&error.code==='SERVICE_IO_FAILED'&&!identityReplayAttempted){identityReplayAttempted=true;const program=path.join(process.env.SystemRoot||'C:\\Windows','System32/WindowsPowerShell/v1.0/powershell.exe');const arguments_=['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')];
-    const diagnostic=await new Promise(resolve=>require('node:child_process').execFile(program,arguments_,{windowsHide:true,timeout:12000,encoding:'utf8',maxBuffer:65536},(failure,stdout,stderr)=>resolve({operation:'readonly-identity-replay',sameNodeTokenAndEnvironment:true,scriptSha256:hash(Buffer.from(script)),exitCode:Number.isInteger(failure?.code)?failure.code:null,errorCode:typeof failure?.code==='string'&&/^[A-Z][A-Z0-9_]{1,70}$/.test(failure.code)?failure.code:null,succeeded:!failure,stdoutTail:diagnosticTail(stdout),stderrTail:diagnosticTail(stderr),maximumTailBytes:2048})));receipt.transportDiagnostics.push(diagnostic);
+    const replayStarted=Date.now();const diagnostic=await new Promise(resolve=>require('node:child_process').execFile(program,arguments_,{windowsHide:true,timeout:12000,encoding:'utf8',maxBuffer:65536},(failure,stdout,stderr)=>resolve({operation:'readonly-identity-replay',sameNodeTokenAndEnvironment:true,scriptSha256:hash(Buffer.from(script)),durationMs:Date.now()-replayStarted,killed:failure?.killed===true,signal:typeof failure?.signal==='string'&&/^[A-Z][A-Z0-9]{1,20}$/.test(failure.signal)?failure.signal:null,exitCode:Number.isInteger(failure?.code)?failure.code:null,errorCode:typeof failure?.code==='string'&&/^[A-Z][A-Z0-9_]{1,70}$/.test(failure.code)?failure.code:null,succeeded:!failure,stdoutTail:diagnosticTail(stdout),stderrTail:diagnosticTail(stderr),maximumTailBytes:2048})));receipt.transportDiagnostics.push(diagnostic);
   }throw error;
 }}
 const oldDirectory=path.join(dataDir,'fixture-old-'+path.basename(work).slice(-32)),oldFile=path.join(oldDirectory,'keep.txt');

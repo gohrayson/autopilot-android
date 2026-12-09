@@ -29,6 +29,7 @@ public final class UpdateUpgradeProbe extends Instrumentation {
     private static final String FEED="https://github.com/gohrayson/autopilot-android/releases/latest/download/latest.json";
     private static final String CERT="6c6831265f4d5593b499b2bfc1bbcaf93f3eb4d143f49fef192d811d4b6060ab";
     private static final String CHECKS="Automatically check for updates";
+    private static final String WIFI_DOWNLOADS="Automatically download on unmetered Wi-Fi";
     private static final String AUTO_INSTALL="Install automatically while VPN is stopped (Android 12+)";
     private static final Set<String> INSTALLERS=Set.of("com.android.packageinstaller","com.google.android.packageinstaller","com.android.permissioncontroller","com.google.android.permissioncontroller");
     private Bundle arguments;
@@ -48,7 +49,7 @@ public final class UpdateUpgradeProbe extends Instrumentation {
             require(PACKAGE.equals(manifest.getString("packageName"))&&manifest.getInt("versionCode")==targetCode,"CANONICAL_TARGET_MISMATCH");
             String targetName=manifest.getString("versionName");result.putString("targetVersionName",targetName);
             ui=getUiAutomation();stage="old-app-launch";launch();stage="old-updates-menu";openUpdates();
-            stage="disable-automatic-checks";setChecked(CHECKS,false);stage="disable-automatic-installs";setChecked(AUTO_INSTALL,false);
+            stage="disable-automatic-checks";setChecked(CHECKS,false);stage="disable-wifi-downloads";setChecked(WIFI_DOWNLOADS,false);stage="disable-automatic-installs";setChecked(AUTO_INSTALL,false);
             require(version(officialPackage())==oldCode,"APP_CHANGED_BEFORE_EXPLICIT_INSTALL");
             stage="verify-old-canonical-feed";verifyCanonicalFeed();
             // Normal Android installation permission is granted only inside the
@@ -57,9 +58,9 @@ public final class UpdateUpgradeProbe extends Instrumentation {
             try(InputStream input=new ParcelFileDescriptor.AutoCloseInputStream(ui.executeShellCommand("appops set app.autopilot.android REQUEST_INSTALL_PACKAGES allow"))){
                 String response=new String(read(input,4096),StandardCharsets.UTF_8);require(!response.contains("Error"),"INSTALL_PERMISSION_SETUP_FAILED");
             }
-            stage="return-to-updates";launch();openUpdates();require(!checked(CHECKS)&&!checked(AUTO_INSTALL),"PREFERENCE_MARKERS_NOT_SAVED");
+            stage="return-to-updates";launch();openUpdates();require(!checked(CHECKS)&&!checked(WIFI_DOWNLOADS)&&!checked(AUTO_INSTALL),"PREFERENCE_MARKERS_NOT_SAVED");
             stage="latest-check";tapText("Check now",15000);
-            long deadline=SystemClock.elapsedRealtime()+240000;boolean requested=false,confirmed=false,ready=false;
+            long deadline=SystemClock.elapsedRealtime()+240000;boolean requested=false,confirmed=false,ready=false,downloadClicked=false;
             while(SystemClock.elapsedRealtime()<deadline){
                 PackageInfo current=officialPackage();
                 if(version(current)==targetCode){require(requested&&confirmed&&targetName.equals(current.versionName),"UNOBSERVED_OR_WRONG_INSTALL");break;}
@@ -68,16 +69,17 @@ public final class UpdateUpgradeProbe extends Instrumentation {
                 if(root!=null){
                     String owner=String.valueOf(root.getPackageName());
                     if(PACKAGE.equals(owner)){
-                        if(contains(root,"Version "+targetName+" is ready to install")){
-                            ready=true;stage="ready-install-click";tapText("Install update",15000);requested=true;stage="android-confirmation";
-                        }else if(!requested){
-                            AccessibilityNodeInfo download=find(root,"Download update",false);
-                            if(download!=null&&download.isEnabled()){stage="latest-download-click";tapText("Download update",5000);stage="latest-download";}
+                        AccessibilityNodeInfo install=find(root,"Install update",false);
+                        if(!requested&&install!=null&&install.refresh()&&install.isEnabled()){
+                            stage="observe-exact-target-ready";require(observeReadyText(targetName,deadline),"EXACT_TARGET_READY_TEXT_NOT_OBSERVED");
+                            ready=true;stage="ready-install-click";tapText("Install update",Math.min(15000,Math.max(1,deadline-SystemClock.elapsedRealtime())));requested=true;stage="android-confirmation";
+                        }else if(!requested&&!downloadClicked){
+                            stage="latest-download-click";if(tapEnabledOnce("Download update"))downloadClicked=true;stage="latest-download";
                         }
                     }else if(requested&&INSTALLERS.contains(owner)){
                         require(contains(root,"Autopilot"),"INSTALLER_APP_LABEL_MISMATCH");
                         AccessibilityNodeInfo accept=find(root,"Update",false);if(accept==null)accept=find(root,"Install",false);
-                        if(accept!=null&&accept.isEnabled()){tapText(String.valueOf(accept.getText()),5000);confirmed=true;stage="replacement";}
+                        if(accept!=null&&accept.isEnabled()){tapText(String.valueOf(accept.getText()),Math.min(5000,Math.max(1,deadline-SystemClock.elapsedRealtime())));confirmed=true;stage="replacement";}
                     }
                 }
                 SystemClock.sleep(250);
@@ -85,7 +87,7 @@ public final class UpdateUpgradeProbe extends Instrumentation {
             stage="updated-package";PackageInfo latest=officialPackage();require(version(latest)==targetCode&&targetName.equals(latest.versionName),"DIRECT_UPGRADE_NOT_COMPLETED");
             require(ready&&requested&&confirmed,"UPDATER_AND_INSTALLER_PROOF_INCOMPLETE");
             stage="preserved-preferences";launch();openUpdates();
-            require(!checked(CHECKS)&&!checked(AUTO_INSTALL),"UPDATE_PREFERENCES_NOT_PRESERVED");verifyCanonicalFeed();
+            require(!checked(CHECKS)&&!checked(WIFI_DOWNLOADS)&&!checked(AUTO_INSTALL),"UPDATE_PREFERENCES_NOT_PRESERVED");verifyCanonicalFeed();
             result.putString("result","PASS");result.putBoolean("canonicalFeed",true);result.putBoolean("actualUpdaterUi",true);
             result.putBoolean("verifiedReadyObserved",true);result.putBoolean("androidConfirmationObserved",true);
             result.putBoolean("directVersionJump",true);result.putBoolean("preferencesPreserved",true);
@@ -152,6 +154,24 @@ public final class UpdateUpgradeProbe extends Instrumentation {
         long until=SystemClock.elapsedRealtime()+3000;
         while(SystemClock.elapsedRealtime()<until){node=find(ui.getRootInActiveWindow(),text,false);if(node!=null&&node.refresh()&&node.isCheckable()&&node.isEnabled()&&node.isChecked()==expected)return;SystemClock.sleep(100);}
         throw new IOException("PREFERENCE_NOT_APPLIED");
+    }
+    private boolean tapEnabledOnce(String text)throws Exception{
+        AccessibilityNodeInfo node=find(ui.getRootInActiveWindow(),text,false);if(node==null||!node.refresh()||!node.isEnabled())return false;
+        node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId());awaitUiIdle();
+        node=find(ui.getRootInActiveWindow(),text,false);if(node==null||!node.refresh()||!node.isEnabled())return false;
+        require(node.isClickable()&&node.performAction(AccessibilityNodeInfo.ACTION_CLICK),"UI_CLICK_REJECTED");return true;
+    }
+    private boolean observeReadyText(String versionName,long overallDeadline){
+        String expected="Version "+versionName+" is ready to install";long until=Math.min(overallDeadline,SystemClock.elapsedRealtime()+10000);
+        for(int scrolls=0;scrolls<=8&&SystemClock.elapsedRealtime()<until;scrolls++){
+            awaitUiIdle();AccessibilityNodeInfo root=ui.getRootInActiveWindow();
+            if(root==null||!PACKAGE.equals(String.valueOf(root.getPackageName())))return false;
+            AccessibilityNodeInfo status=find(root,expected,false);
+            if(status!=null&&status.refresh()&&expected.equals(String.valueOf(status.getText())))return true;
+            AccessibilityNodeInfo scroll=byClass(root,"android.widget.ScrollView",0);
+            if(scroll==null||!scroll.refresh()||!scroll.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))return false;
+        }
+        return false;
     }
     private void tapText(String text,long timeout)throws Exception{tapSelector(text,false,timeout);}
     private void tapDescription(String text,long timeout)throws Exception{tapSelector(text,true,timeout);}
