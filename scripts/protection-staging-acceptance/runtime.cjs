@@ -8,9 +8,16 @@ const wp=require(path.join(workspace,'src/main/windows-protection')),ps=require(
 const dataRoot=path.join(process.env.APPDATA,'Autopilot'),dataDir=path.join(dataRoot,'protection'),wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
 let setupRequests=0;
-const receipt={schemaVersion:1,status:'FAILED',stage:'initialization',appLaunchMode:mode,cases:[],preparations:[],errors:[],realProviderCoverage:false};
+const receipt={schemaVersion:1,status:'FAILED',stage:'initialization',appLaunchMode:mode,cases:[],preparations:[],transportDiagnostics:[],errors:[],realProviderCoverage:false};
 function safe(value){return Object.fromEntries(['state','code','checkedAt','desiredEnabled','shieldScope','allProfilesShield','auditEnabled','auditPolicyFlags','auditBaselineFlags','firewallProfiles','recoveryStatus','bootstrapDiagnostic','serviceReady','serviceVersion','serviceCode'].map(key=>[key,value[key]]));}
 function save(name,value){fs.writeFileSync(path.join(work,name),JSON.stringify(value));}
+function diagnosticTail(raw){let text=String(raw||'');text=text.replace(/#< CLIXML\s*/g,'').replace(/<S S="Error">([^<]*)<\/S>/g,(_,line)=>line.replace(/_x([a-f0-9]{4})_/gi,(_,hex)=>String.fromCharCode(parseInt(hex,16)))).replace(/<[^>]*>/g,'');text=text.replace(/[a-z]:[\\/][^\r\n"<>]*/gi,'<path>').replace(/\\\\[^\r\n"<>]+/g,'<path>').replace(/https?:\/\/[^\s"<>]+/gi,'<url>').replace(/(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})/g,'<credential>').replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi,'Bearer <credential>').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g,'?');const bytes=Buffer.from(text);let start=Math.max(0,bytes.length-2048);while(start<bytes.length&&(bytes[start]&0xc0)===0x80)start++;return bytes.subarray(start).toString('utf8');}
+let identityReplayAttempted=false;
+async function actualClient(script,options,config){try{return await ps.runServicePowerShell(script,options);}catch(error){
+  if(config?.action==='identity'&&error.code==='SERVICE_IO_FAILED'&&!identityReplayAttempted){identityReplayAttempted=true;const program=path.join(process.env.SystemRoot||'C:\\Windows','System32/WindowsPowerShell/v1.0/powershell.exe');const arguments_=['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')];
+    const diagnostic=await new Promise(resolve=>require('node:child_process').execFile(program,arguments_,{windowsHide:true,timeout:12000,encoding:'utf8',maxBuffer:65536},(failure,stdout,stderr)=>resolve({operation:'readonly-identity-replay',sameNodeTokenAndEnvironment:true,scriptSha256:hash(Buffer.from(script)),exitCode:Number.isInteger(failure?.code)?failure.code:null,errorCode:typeof failure?.code==='string'&&/^[A-Z][A-Z0-9_]{1,70}$/.test(failure.code)?failure.code:null,succeeded:!failure,stdoutTail:diagnosticTail(stdout),stderrTail:diagnosticTail(stderr),maximumTailBytes:2048})));receipt.transportDiagnostics.push(diagnostic);
+  }throw error;
+}}
 const oldDirectory=path.join(dataDir,'fixture-old-'+path.basename(work).slice(-32)),oldFile=path.join(oldDirectory,'keep.txt');
 async function observe(paths){
   const data=Buffer.from(JSON.stringify({paths,root:dataRoot,oldDirectory,oldFile})).toString('base64');
@@ -26,7 +33,7 @@ async function preparation(kind,directory,work){
   receipt.preparations.push({kind,launchMode:mode,freshDefaultOwnerReproduced:true,allFinalOwnersUser:true,allFinalAclsExactProtectedNonInheriting:true,rootAndOldChildAclsUnchanged:true,oldChildBytesUnchanged:true,actualOpenNodeHandlesAccepted:true});return result;
 }
 async function run(script,options={}){
-  if(!options.plain){const match=script.match(/\$c=\[Text.Encoding\]::UTF8.GetString\(\[Convert\]::FromBase64String\('([A-Za-z0-9+/=]+)'\)\)/);if(match){const config=JSON.parse(Buffer.from(match[1],'base64').toString('utf8'));if(config.action==='prepare')return preparation('setup',config.directory,()=>ps.runServicePowerShell(script,options));}return ps.runServicePowerShell(script,options);}
+  if(!options.plain){const match=script.match(/\$c=\[Text.Encoding\]::UTF8.GetString\(\[Convert\]::FromBase64String\('([A-Za-z0-9+/=]+)'\)\)/);if(match){const config=JSON.parse(Buffer.from(match[1],'base64').toString('utf8'));if(config.action==='prepare')return preparation('setup',config.directory,()=>actualClient(script,options,config));return actualClient(script,options,config);}return actualClient(script,options,null);}
   assert.equal(++setupRequests,1,'Only the initial fixed setup is allowed');
   const match=script.match(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/);assert.ok(match);
   const child=require('node:zlib').gunzipSync(Buffer.from(match[1],'base64')).toString('utf8');
@@ -45,7 +52,7 @@ async function main(){
   const broker=ps.createProtectionService({dataDir,run});const protection=wp.createWindowsProtection({dataDir,broker,run:async(script,options)=>{const match=script.match(/-ConfigBase64 '([A-Za-z0-9+/=]+)'$/);if(match){const config=JSON.parse(Buffer.from(match[1],'base64').toString('utf8'));if(config.mode==='prepare')return preparation('session',config.directory,()=>wp.runProtectionScript(script,options));}return wp.runProtectionScript(script,options);}});
   try{
     const identity=await broker._identity();save('node-identity.json',{pid:process.pid,ticks:identity.parentTicks,userSid:identity.userSid});
-    receipt.stage='baseline';const before=JSON.parse((await wp.runProtectionScript(wp.collectorScript({mode:'inspect',nonce:'a'.repeat(32)}),{timeoutMs:20000})).trim().split(/\r?\n/).at(-1));
+    receipt.stage='baseline';const before=JSON.parse((await wp.runProtectionScript(wp.collectorScript({mode:'inspect',nonce:'a'.repeat(32)}),{plain:true,timeoutMs:20000})).trim().split(/\r?\n/).at(-1));
     receipt.stage='initial-start';
     const active=await protection.start({requestElevation:true});assert.equal(active.state,'monitoring');assert.equal(active.allProfilesShield,true);assert.equal(active.shieldScope,'all');assert.equal(active.auditEnabled,true);assert.equal(active.serviceReady,true);
     receipt.cases.push({name:'actual-scm-collector-monitors-all-profiles',status:'PASS',proof:safe(active)});

@@ -181,7 +181,7 @@ class WindowsProtection extends EventEmitter {
             const bytes = Buffer.alloc(stat.size); await this._session.output.read(bytes, 0, bytes.length, 0);
             try { snapshot = JSON.parse(bytes.toString('utf8')); break; } catch { if (retry === 2) throw new Error('PROTECTION_SNAPSHOT'); await this._wait(25); }
           }
-        } else snapshot = parseJsonOutput(await this._run(collectorScript({ mode: 'inspect', nonce }), { timeoutMs: 10000 }));
+        } else snapshot = parseJsonOutput(await this._run(collectorScript({ mode: 'inspect', nonce }), { plain: true, timeoutMs: 10000 }));
         const normalized = model.normalizeSnapshot(snapshot, this._now(), nonce);
         if (this._session) this._session.awaitingFirstState = false;
         if (this._session && normalized.state === 'monitoring' && normalized.shieldScope !== this._session.shieldScope) {

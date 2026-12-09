@@ -137,8 +137,22 @@ public final class UpdateUpgradeProbe extends Instrumentation {
         AccessibilityNodeInfo edit=byClass(ui.getRootInActiveWindow(),"android.widget.EditText",0);
         require(edit!=null&&FEED.equals(String.valueOf(edit.getText())),"APP_FEED_IS_NOT_CANONICAL_LATEST");tapText("Cancel",5000);
     }
-    private boolean checked(String text)throws Exception{AccessibilityNodeInfo node=awaitText(text,5000);require(node.isCheckable(),"PREFERENCE_CONTROL_MISSING");return node.isChecked();}
-    private void setChecked(String text,boolean expected)throws Exception{AccessibilityNodeInfo node=awaitText(text,10000);require(node.isCheckable()&&node.isEnabled(),"PREFERENCE_CONTROL_UNAVAILABLE");if(node.isChecked()!=expected)tapText(text,10000);require(checked(text)==expected,"PREFERENCE_NOT_APPLIED");}
+    private boolean checked(String text)throws Exception{return awaitCheckBox(text,5000).isChecked();}
+    private AccessibilityNodeInfo awaitCheckBox(String text,long timeout)throws Exception{
+        long until=SystemClock.elapsedRealtime()+timeout;
+        while(SystemClock.elapsedRealtime()<until){AccessibilityNodeInfo node=find(ui.getRootInActiveWindow(),text,false);if(node!=null&&node.refresh()&&node.isCheckable()&&node.isEnabled())return node;SystemClock.sleep(100);}
+        throw new IOException("PREFERENCE_CONTROL_UNAVAILABLE");
+    }
+    private void setChecked(String text,boolean expected)throws Exception{
+        AccessibilityNodeInfo node=awaitCheckBox(text,10000);if(node.isChecked()==expected)return;
+        node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId());awaitUiIdle();
+        node=awaitCheckBox(text,10000);if(node.isChecked()==expected)return;
+        require(node.performAction(AccessibilityNodeInfo.ACTION_CLICK),"UI_CLICK_REJECTED");
+        // Observe the single click's asynchronous state update; never toggle again.
+        long until=SystemClock.elapsedRealtime()+3000;
+        while(SystemClock.elapsedRealtime()<until){node=find(ui.getRootInActiveWindow(),text,false);if(node!=null&&node.refresh()&&node.isCheckable()&&node.isEnabled()&&node.isChecked()==expected)return;SystemClock.sleep(100);}
+        throw new IOException("PREFERENCE_NOT_APPLIED");
+    }
     private void tapText(String text,long timeout)throws Exception{tapSelector(text,false,timeout);}
     private void tapDescription(String text,long timeout)throws Exception{tapSelector(text,true,timeout);}
     private void tapSelector(String text,boolean description,long timeout)throws Exception{
