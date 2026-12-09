@@ -25,6 +25,16 @@ function Descendant-Snapshot([string]$Container){
   return $snapshot
 }
 function Need-SameSnapshot($Before,$After){Need ($Before.Count -eq $After.Count) 'LEGACY_DESCENDANT_COUNT_CHANGED';foreach($key in $Before.Keys){Need ($After.ContainsKey($key) -and $Before[$key].descriptor -ceq $After[$key].descriptor -and $Before[$key].hash -ceq $After[$key].hash) 'LEGACY_DESCENDANT_CHANGED'}}
+function Hash-StagedCollector([string]$Path){
+  # The real adapter deliberately retains its writable Node handle. This
+  # observer shares it; the privileged installer independently pins/rechecks it.
+  $limit=131072;$stream=[IO.FileStream]::new($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete));$digest=[Security.Cryptography.SHA256]::Create()
+  try{
+    Need ($stream.Length -ge 1 -and $stream.Length -le $limit) 'STAGED_COLLECTOR_SIZE';$buffer=[byte[]]::new(8192);$total=0
+    while($true){$read=$stream.Read($buffer,0,[Math]::Min($buffer.Length,$limit-$total+1));if($read -eq 0){break};$total+=$read;Need ($total -le $limit) 'STAGED_COLLECTOR_GREW';$null=$digest.TransformBlock($buffer,0,$read,$buffer,0)}
+    Need ($stream.Length -eq $total -and $total -le $limit) 'STAGED_COLLECTOR_CHANGED';$null=$digest.TransformFinalBlock([byte[]]::new(0),0,0);return [BitConverter]::ToString($digest.Hash).Replace('-','').ToLowerInvariant()
+  }finally{$digest.Dispose();$stream.Dispose()}
+}
 $parent=$null;$setup=$null;$setupRuns=@();$ownedServiceName=$null;$modeProof=$null;$fixtureResult=$null;$errors=@();$serviceHash=$null;$parentExitCode=$null;$parentDiagnostic=$null;$legacyBroker=$null;$legacyCollector=$null;$legacyProof=$null
 try{
   Set-Stage 'fixture-directories'
@@ -46,7 +56,7 @@ try{
     if($handled -lt 2 -and (Test-Path -LiteralPath $requestFile)){
       Set-Stage 'setup-read'
       $request=Get-Content -LiteralPath $requestFile -Raw|ConvertFrom-Json;$cfg=$request.config;Need ((Get-Item -LiteralPath $requestFile).Length -le 16384) 'SETUP_HANDOVER_SIZE';Need ($cfg.userSid -ceq $sid -and $cfg.userDataRoot -ceq $dataRoot -and (Split-Path $cfg.stagingDirectory) -ceq (Join-Path $dataRoot 'protection')) 'SETUP_HANDOVER_PATH';Need ($request.setupSourceSha256 -ceq (Get-FileHash -LiteralPath (Join-Path $workspace 'src/main/protection/service-setup.ps1') -Algorithm SHA256).Hash.ToLowerInvariant()) 'SETUP_HANDOVER_SOURCE'
-      Need ($request.index -eq ($handled+1) -and $cfg.collectorHash -ceq $(if($handled -eq 0){$seedCollectorHash}else{$currentCollectorHash})) 'SETUP_COLLECTOR_COHORT';Need ((Get-FileHash -LiteralPath (Join-Path $cfg.stagingDirectory 'collector.ps1') -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $cfg.collectorHash) 'STAGED_COLLECTOR_HASH'
+      Need ($request.index -eq ($handled+1) -and $cfg.collectorHash -ceq $(if($handled -eq 0){$seedCollectorHash}else{$currentCollectorHash})) 'SETUP_COLLECTOR_COHORT';Need ((Hash-StagedCollector (Join-Path $cfg.stagingDirectory 'collector.ps1')) -ceq $cfg.collectorHash) 'STAGED_COLLECTOR_HASH'
       Set-Stage 'setup-parent';$nodeProcess=Get-Process -Id $cfg.parentPid -ErrorAction Stop;try{$actual=Get-CimInstance Win32_Process -Filter "ProcessId=$($cfg.parentPid)";Need ($actual.ParentProcessId -eq $parent.Id -and [string]::Equals($nodeProcess.Path,$node,[StringComparison]::OrdinalIgnoreCase) -and [string]$nodeProcess.StartTime.ToUniversalTime().Ticks -ceq $cfg.parentTicks) 'SETUP_HANDOVER_PARENT';$owner=Invoke-CimMethod -InputObject $actual -MethodName GetOwnerSid;Need ($owner.ReturnValue -eq 0 -and $owner.Sid -ceq $sid) 'SETUP_HANDOVER_USER';$nodeToken=[RestrictedBackend]::Token($nodeProcess);if($AppLaunchMode -ceq 'elevated'){Need ($nodeToken.isAdministrator -and $nodeToken.integrityRid -ge 12288) 'NODE_ELEVATION_MISMATCH'}else{Need $nodeToken.isRestrictedMedium 'NODE_RESTRICTION_MISMATCH'}}finally{$nodeProcess.Dispose()}
       Set-Stage 'setup-payload'
       $ownedServiceName=[string]$cfg.serviceName;Need ($ownedServiceName -ceq ('AutopilotProtection_'+$sidHash)) 'SETUP_SERVICE_NAME';$serviceHash=[string]$cfg.serviceHash;Need ($serviceHash -ceq (Get-Content -LiteralPath (Join-Path $workspace 'assets/protection/service-manifest.json') -Raw|ConvertFrom-Json).serviceHash) 'SETUP_PAYLOAD_HASH'
