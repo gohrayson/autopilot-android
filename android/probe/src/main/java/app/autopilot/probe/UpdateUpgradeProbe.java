@@ -74,7 +74,8 @@ public final class UpdateUpgradeProbe extends Instrumentation {
                             stage="observe-exact-target-ready";require(observeReadyText(targetName,deadline),"EXACT_TARGET_READY_TEXT_NOT_OBSERVED");
                             ready=true;stage="ready-install-click";tapText("Install update",Math.min(15000,Math.max(1,deadline-SystemClock.elapsedRealtime())));requested=true;stage="android-confirmation";
                         }else if(!requested&&!downloadClicked){
-                            stage="latest-download-click";if(tapEnabledOnce("Download update"))downloadClicked=true;stage="latest-download";
+                            String action=find(root,"Resume download",false)!=null?"Resume download":"Download update";
+                            stage="latest-download-click";if(tapEnabledOnce(action)){downloadClicked=true;result.putString("downloadAction",action);}stage="latest-download";
                         }
                     }else if(requested&&INSTALLERS.contains(owner)){
                         require(contains(root,"Autopilot"),"INSTALLER_APP_LABEL_MISMATCH");
