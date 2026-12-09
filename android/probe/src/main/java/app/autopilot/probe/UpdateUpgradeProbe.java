@@ -47,17 +47,17 @@ public final class UpdateUpgradeProbe extends Instrumentation {
             stage="canonical-manifest";JSONObject manifest=manifest();
             require(PACKAGE.equals(manifest.getString("packageName"))&&manifest.getInt("versionCode")==targetCode,"CANONICAL_TARGET_MISMATCH");
             String targetName=manifest.getString("versionName");result.putString("targetVersionName",targetName);
-            ui=getUiAutomation();stage="old-updates-ui";launch();openUpdates();
-            setChecked(CHECKS,false);setChecked(AUTO_INSTALL,false);
+            ui=getUiAutomation();stage="old-app-launch";launch();stage="old-updates-menu";openUpdates();
+            stage="disable-automatic-checks";setChecked(CHECKS,false);stage="disable-automatic-installs";setChecked(AUTO_INSTALL,false);
             require(version(officialPackage())==oldCode,"APP_CHANGED_BEFORE_EXPLICIT_INSTALL");
-            verifyCanonicalFeed();
+            stage="verify-old-canonical-feed";verifyCanonicalFeed();
             // Normal Android installation permission is granted only inside the
             // explicitly disposable emulator, after unattended installs are off.
             stage="installation-permission";
             try(InputStream input=new ParcelFileDescriptor.AutoCloseInputStream(ui.executeShellCommand("appops set app.autopilot.android REQUEST_INSTALL_PACKAGES allow"))){
                 String response=new String(read(input,4096),StandardCharsets.UTF_8);require(!response.contains("Error"),"INSTALL_PERMISSION_SETUP_FAILED");
             }
-            launch();openUpdates();require(!checked(CHECKS)&&!checked(AUTO_INSTALL),"PREFERENCE_MARKERS_NOT_SAVED");
+            stage="return-to-updates";launch();openUpdates();require(!checked(CHECKS)&&!checked(AUTO_INSTALL),"PREFERENCE_MARKERS_NOT_SAVED");
             stage="latest-check";tapText("Check now",15000);
             long deadline=SystemClock.elapsedRealtime()+240000;boolean requested=false,confirmed=false,ready=false;
             while(SystemClock.elapsedRealtime()<deadline){
@@ -69,15 +69,15 @@ public final class UpdateUpgradeProbe extends Instrumentation {
                     String owner=String.valueOf(root.getPackageName());
                     if(PACKAGE.equals(owner)){
                         if(contains(root,"Version "+targetName+" is ready to install")){
-                            ready=true;tapText("Install update",15000);requested=true;stage="android-confirmation";
+                            ready=true;stage="ready-install-click";tapText("Install update",15000);requested=true;stage="android-confirmation";
                         }else if(!requested){
                             AccessibilityNodeInfo download=find(root,"Download update",false);
-                            if(download!=null&&download.isEnabled())click(download);
+                            if(download!=null&&download.isEnabled()){stage="latest-download-click";tapText("Download update",5000);stage="latest-download";}
                         }
                     }else if(requested&&INSTALLERS.contains(owner)){
                         require(contains(root,"Autopilot"),"INSTALLER_APP_LABEL_MISMATCH");
                         AccessibilityNodeInfo accept=find(root,"Update",false);if(accept==null)accept=find(root,"Install",false);
-                        if(accept!=null&&accept.isEnabled()){click(accept);confirmed=true;stage="replacement";}
+                        if(accept!=null&&accept.isEnabled()){tapText(String.valueOf(accept.getText()),5000);confirmed=true;stage="replacement";}
                     }
                 }
                 SystemClock.sleep(250);
@@ -119,7 +119,7 @@ public final class UpdateUpgradeProbe extends Instrumentation {
     }
     private void openUpdates()throws Exception{
         AccessibilityNodeInfo root=ui.getRootInActiveWindow();if(root!=null&&contains(root,"App updates")&&find(root,"Check now",false)!=null)return;
-        tapDescription("More options",15000);tapText("Updates",5000);awaitText("App updates",5000);
+        String prefix=stage;stage=prefix+"-more-options";tapDescription("More options",15000);stage=prefix+"-updates-row";tapText("Updates",5000);stage=prefix+"-dialog";awaitText("App updates",5000);
     }
     private void verifyCanonicalFeed()throws Exception{
         tapText("Update server",10000);awaitText("Public HTTPS update feed",5000);
@@ -127,18 +127,32 @@ public final class UpdateUpgradeProbe extends Instrumentation {
         require(edit!=null&&FEED.equals(String.valueOf(edit.getText())),"APP_FEED_IS_NOT_CANONICAL_LATEST");tapText("Cancel",5000);
     }
     private boolean checked(String text)throws Exception{AccessibilityNodeInfo node=awaitText(text,5000);require(node.isCheckable(),"PREFERENCE_CONTROL_MISSING");return node.isChecked();}
-    private void setChecked(String text,boolean expected)throws Exception{AccessibilityNodeInfo node=awaitText(text,10000);require(node.isCheckable()&&node.isEnabled(),"PREFERENCE_CONTROL_UNAVAILABLE");if(node.isChecked()!=expected)click(node);require(checked(text)==expected,"PREFERENCE_NOT_APPLIED");}
-    private void tapText(String text,long timeout)throws Exception{click(awaitText(text,timeout));}
-    private void tapDescription(String text,long timeout)throws Exception{
-        long until=SystemClock.elapsedRealtime()+timeout;while(SystemClock.elapsedRealtime()<until){AccessibilityNodeInfo node=find(ui.getRootInActiveWindow(),text,true);if(node!=null&&node.isEnabled()){click(node);return;}SystemClock.sleep(100);}throw new IOException("APP_MENU_NOT_VISIBLE");
+    private void setChecked(String text,boolean expected)throws Exception{AccessibilityNodeInfo node=awaitText(text,10000);require(node.isCheckable()&&node.isEnabled(),"PREFERENCE_CONTROL_UNAVAILABLE");if(node.isChecked()!=expected)tapText(text,10000);require(checked(text)==expected,"PREFERENCE_NOT_APPLIED");}
+    private void tapText(String text,long timeout)throws Exception{tapSelector(text,false,timeout);}
+    private void tapDescription(String text,long timeout)throws Exception{tapSelector(text,true,timeout);}
+    private void tapSelector(String text,boolean description,long timeout)throws Exception{
+        long until=SystemClock.elapsedRealtime()+timeout;
+        while(SystemClock.elapsedRealtime()<until){
+            awaitUiIdle();AccessibilityNodeInfo node=find(ui.getRootInActiveWindow(),text,description);
+            if(node!=null&&node.isEnabled()){
+                node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId());
+                // Scrolling/layout/menu transitions invalidate accessibility nodes. Re-query
+                // the same selector after idle instead of clicking an obsolete parent handle.
+                awaitUiIdle();node=find(ui.getRootInActiveWindow(),text,description);
+                for(int depth=0;node!=null&&depth<8;depth++,node=node.getParent()){
+                    if(node.isClickable()&&node.isEnabled()){
+                        if(node.performAction(AccessibilityNodeInfo.ACTION_CLICK)){awaitUiIdle();return;}
+                        break;
+                    }
+                }
+            }
+            SystemClock.sleep(100);
+        }
+        throw new IOException(description?"APP_MENU_NOT_VISIBLE":"UI_CLICK_REJECTED");
     }
+    private void awaitUiIdle(){try{ui.waitForIdle(150,1000);}catch(java.util.concurrent.TimeoutException changingUi){/* Retry selectors within their outer deadline. */}}
     private AccessibilityNodeInfo awaitText(String text,long timeout)throws Exception{
         long until=SystemClock.elapsedRealtime()+timeout;while(SystemClock.elapsedRealtime()<until){AccessibilityNodeInfo node=find(ui.getRootInActiveWindow(),text,false);if(node!=null&&node.isEnabled())return node;SystemClock.sleep(100);}throw new IOException("EXPECTED_UI_CONTROL_NOT_AVAILABLE");
-    }
-    private static void click(AccessibilityNodeInfo node)throws IOException{
-        node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId());
-        for(int depth=0;node!=null&&depth<8;depth++,node=node.getParent())if(node.isClickable()&&node.isEnabled()){require(node.performAction(AccessibilityNodeInfo.ACTION_CLICK),"UI_CLICK_REJECTED");return;}
-        throw new IOException("UI_CONTROL_NOT_CLICKABLE");
     }
     private static AccessibilityNodeInfo find(AccessibilityNodeInfo root,String text,boolean description){return find(root,text,description,0);}
     private static AccessibilityNodeInfo find(AccessibilityNodeInfo node,String text,boolean description,int depth){
