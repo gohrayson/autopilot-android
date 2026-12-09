@@ -2,7 +2,7 @@
   "protocolVersion": 1,
   "serviceVersion": "1.0.0",
   "serviceHash": "5c690bc98eddcf151b34ea8d5856d0f22ebed6030268ccb0be42cd85149c450a",
-  "collectorHash": "eb7ac6db5222ec0c8016202f841f65ee91a6c2c54cf41a6a8b924d6873d7c462",
+  "collectorHash": "013194dd1acb82002eec4ee0a0e737ac198bee681471c35287e56ab081e66f69",
   "sourceHash": "966ec2102134a7d9a2627cf054b5a18a14fcb7b1b0afc0599a2ae979a153b92f",
   "serviceFile": "AutopilotProtectionService.exe",
   "collectorFile": "collector.ps1"

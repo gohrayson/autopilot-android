@@ -113,9 +113,20 @@ public final class UpdateUpgradeProbe extends Instrumentation {
         ByteArrayOutputStream bytes=new ByteArrayOutputStream();byte[] buffer=new byte[4096];int count;while((count=input.read(buffer))!=-1){if(bytes.size()+count>maximum)throw new IOException("PROBE_BODY_BOUND");bytes.write(buffer,0,count);}return bytes.toByteArray();
     }
     private void launch()throws Exception{
-        Intent intent=getTargetContext().getPackageManager().getLaunchIntentForPackage(PACKAGE);require(intent!=null,"PRODUCTION_LAUNCH_INTENT_MISSING");
-        getTargetContext().startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TOP));
-        long until=SystemClock.elapsedRealtime()+15000;while(SystemClock.elapsedRealtime()<until){AccessibilityNodeInfo root=ui.getRootInActiveWindow();if(root!=null&&PACKAGE.equals(String.valueOf(root.getPackageName())))return;SystemClock.sleep(100);}throw new IOException("PRODUCTION_ACTIVITY_NOT_VISIBLE");
+        long until=SystemClock.elapsedRealtime()+15000,nextLaunch=0;
+        while(SystemClock.elapsedRealtime()<until){
+            AccessibilityNodeInfo root=ui.getRootInActiveWindow();if(root!=null&&PACKAGE.equals(String.valueOf(root.getPackageName())))return;
+            if(SystemClock.elapsedRealtime()>=nextLaunch){
+                Intent intent=getTargetContext().getPackageManager().getLaunchIntentForPackage(PACKAGE);require(intent!=null,"PRODUCTION_LAUNCH_INTENT_MISSING");
+                try{getTargetContext().startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TOP));}
+                catch(SecurityException frozen){if(frozen.getMessage()==null||!frozen.getMessage().contains("currently frozen"))throw frozen;}
+                // PackageManager exposes the new version before replacement's
+                // temporary process-start freeze ends. Retry the fresh intent.
+                nextLaunch=SystemClock.elapsedRealtime()+1000;
+            }
+            SystemClock.sleep(100);
+        }
+        throw new IOException("PRODUCTION_ACTIVITY_NOT_VISIBLE");
     }
     private void openUpdates()throws Exception{
         AccessibilityNodeInfo root=ui.getRootInActiveWindow();if(root!=null&&contains(root,"App updates")&&find(root,"Check now",false)!=null)return;

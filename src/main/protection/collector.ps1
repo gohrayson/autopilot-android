@@ -23,8 +23,12 @@ public static class AutopilotProtectionNative {
   [StructLayout(LayoutKind.Sequential)] struct FileInfo { public uint Attr, C1,C2,A1,A2,W1,W2,Volume,SizeHigh,SizeLow,Links,IndexHigh,IndexLow; }
   [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetFileInformationByHandle(SafeFileHandle file,out FileInfo info);
   static Guid Sub = new Guid("0CCE9226-69AE-11D9-BED3-505054503030");
+  public static uint AuditSemanticBits(uint flags) { if(flags>7)throw new ArgumentOutOfRangeException("flags");return flags&3; }
+  public static uint AuditNativeSetValue(uint flags) { uint bits=AuditSemanticBits(flags);return bits==0?4u:bits; }
   public static uint AuditFlags() { IntPtr p; if(!AuditQuerySystemPolicy(new[]{Sub},1,out p)) throw new System.ComponentModel.Win32Exception(); try{return ((AuditPolicy)Marshal.PtrToStructure(p,typeof(AuditPolicy))).Flags;}finally{AuditFree(p);} }
-  public static void SetAudit(uint flags) { IntPtr token; if(!OpenProcessToken(System.Diagnostics.Process.GetCurrentProcess().Handle,0x28,out token)) throw new System.ComponentModel.Win32Exception(); try{long luid; if(!LookupPrivilegeValue(null,"SeSecurityPrivilege",out luid))throw new System.ComponentModel.Win32Exception(); var s=new TokenPrivilege{Count=1,Luid=luid,Attributes=2}; if(!AdjustTokenPrivileges(token,false,ref s,0,IntPtr.Zero,IntPtr.Zero)||Marshal.GetLastWin32Error()!=0)throw new System.ComponentModel.Win32Exception(); if(!AuditSetSystemPolicy(new[]{new AuditPolicy{Sub=Sub,Flags=flags}},1))throw new System.ComponentModel.Win32Exception();}finally{CloseHandle(token);} }
+  // Zero is UNCHANGED to AuditSetSystemPolicy, not disabled. Explicit NONE is
+  // required to restore a disabled baseline; queried raw flags stay untouched.
+  public static void SetAudit(uint flags) { uint native=AuditNativeSetValue(flags);IntPtr token; if(!OpenProcessToken(System.Diagnostics.Process.GetCurrentProcess().Handle,0x28,out token)) throw new System.ComponentModel.Win32Exception(); try{long luid; if(!LookupPrivilegeValue(null,"SeSecurityPrivilege",out luid))throw new System.ComponentModel.Win32Exception(); var s=new TokenPrivilege{Count=1,Luid=luid,Attributes=2}; if(!AdjustTokenPrivileges(token,false,ref s,0,IntPtr.Zero,IntPtr.Zero)||Marshal.GetLastWin32Error()!=0)throw new System.ComponentModel.Win32Exception(); if(!AuditSetSystemPolicy(new[]{new AuditPolicy{Sub=Sub,Flags=native}},1))throw new System.ComponentModel.Win32Exception();}finally{CloseHandle(token);} }
   static string Id(FileInfo f){return f.Volume.ToString()+":"+f.IndexHigh.ToString()+":"+f.IndexLow.ToString();}
   public static string FileIdentity(string path) { using(var s=OpenExisting(path,false,null)){FileInfo f;if(!GetFileInformationByHandle(s.SafeFileHandle,out f))throw new System.ComponentModel.Win32Exception();return Id(f);} }
   public static SafeFileHandle PinDirectory(string path) {var h=CreateFile(path,0x80000000u,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);if(h.IsInvalid)throw new System.ComponentModel.Win32Exception();FileInfo f;if(!GetFileInformationByHandle(h,out f)||(f.Attr&0x400)!=0||(f.Attr&0x10)==0){h.Dispose();throw new Exception("Unsafe protection directory");}return h;}
@@ -197,7 +201,19 @@ function Enforced-Rules($j,$fw) {
 function Restore-Journal($j,$fw) {
   if($null -eq $j -or $j.version -ne 1){return}
   $failures=New-Object 'Collections.Generic.List[string]'
-  try{$flags=[AutopilotProtectionNative]::AuditFlags();if($flags -eq [uint32]$j.auditApplied){[AutopilotProtectionNative]::SetAudit([uint32]$j.auditBefore)}}catch{$failures.Add('audit')}
+  try{
+    $flags=[AutopilotProtectionNative]::AuditFlags()
+    if([AutopilotProtectionNative]::AuditSemanticBits($flags) -eq [AutopilotProtectionNative]::AuditSemanticBits([uint32]$j.auditApplied)){
+      [AutopilotProtectionNative]::SetAudit([uint32]$j.auditBefore)
+      $restored=[AutopilotProtectionNative]::AuditFlags()
+      if([AutopilotProtectionNative]::AuditSemanticBits($restored) -ne [AutopilotProtectionNative]::AuditSemanticBits([uint32]$j.auditBefore)){throw 'Audit policy restoration readback did not match baseline'}
+    }else{
+      # A later administrator owns the changed value. Observe it again without
+      # writing; do not retire our journal if our applied value reappeared.
+      $foreign=[AutopilotProtectionNative]::AuditFlags()
+      if([AutopilotProtectionNative]::AuditSemanticBits($foreign) -eq [AutopilotProtectionNative]::AuditSemanticBits([uint32]$j.auditApplied)){throw 'Audit policy changed during foreign-policy verification'}
+    }
+  }catch{$failures.Add('audit')}
   foreach($p in @($j.profiles)) {
     if($p.mask -notin @(1,2,4)){$failures.Add('profile');continue}
     if($p.changed) {
